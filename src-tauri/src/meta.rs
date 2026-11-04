@@ -127,6 +127,7 @@ pub fn prepare(path: &Path) -> Prep {
         // bytes des formats supportés ; router vers le bon nettoyeur, ou rester VISIBLE.
         _ => match sniff_magic(path) {
             Some(Magic::Heif) => Prep::Skipped(HEIF_NON_NETTOYABLE),
+            Some(Magic::SansNettoyeur) => Prep::Skipped(FORMAT_SANS_NETTOYEUR),
             Some(Magic::Jpeg) => clean_in_memory(path, size, clean_jpeg),
             Some(Magic::Png) => clean_in_memory(path, size, clean_png),
             Some(Magic::Webp) => clean_in_memory(path, size, clean_webp),
@@ -197,7 +198,15 @@ enum Magic {
     Heif,
     Pdf,
     Zip,
+    /// Format porteur de métadonnées RECONNU par son contenu mais sans nettoyeur : TIFF (conteneur
+    /// EXIF des RAW Pentax/Samsung/Nikon…), PSD, AIFF, et le CR3 de Canon (ftyp `crx `, dont
+    /// l'EXIF/GPS vit dans `moov/uuid` que le nettoyeur MP4 ignore). Audit 2026-11 : ces fichiers,
+    /// sans extension connue, partaient sans le moindre événement (TIFF/PSD) ou étaient
+    /// annoncés « nettoyés » alors que leur GPS restait (CR3).
+    SansNettoyeur,
 }
+
+const FORMAT_SANS_NETTOYEUR: &str = "format à métadonnées (TIFF/RAW, PSD, AIFF, CR3) non nettoyable pour l'instant";
 
 const HEIF_NON_NETTOYABLE: &str = "HEIF/AVIF : métadonnées non nettoyables pour l'instant";
 
@@ -278,7 +287,23 @@ fn sniff_bytes(h: &[u8]) -> Option<Magic> {
         return Some(Magic::Zip);
     }
     if h.len() >= 8 && &h[4..8] == b"ftyp" {
+        if h.len() >= 12 && &h[8..12] == b"crx " {
+            return Some(Magic::SansNettoyeur); // Canon CR3 : photo, pas une vidéo
+        }
         return Some(if ftyp_est_heif(h) { Magic::Heif } else { Magic::Mp4 });
+    }
+    // TIFF classique et BigTIFF (II/MM), PSD, AIFF/AIFC : porteurs d'EXIF/XMP, sans nettoyeur.
+    if h.len() >= 4
+        && (h[..4] == [0x49, 0x49, 0x2A, 0x00]
+            || h[..4] == [0x4D, 0x4D, 0x00, 0x2A]
+            || h[..4] == [0x49, 0x49, 0x2B, 0x00]
+            || h[..4] == [0x4D, 0x4D, 0x00, 0x2B]
+            || &h[..4] == b"8BPS")
+    {
+        return Some(Magic::SansNettoyeur);
+    }
+    if h.len() >= 12 && &h[..4] == b"FORM" && (&h[8..12] == b"AIFF" || &h[8..12] == b"AIFC") {
+        return Some(Magic::SansNettoyeur);
     }
     if h.len() >= 3 && &h[..3] == b"ID3" {
         return Some(Magic::Mp3);
@@ -774,8 +799,10 @@ fn clean_mp4_file(path: &Path, size: u64) -> Prep {
     }
     // Filet : même avec une extension vidéo (`.mp4`, `.mov`…), un HEIF/AVIF ne doit JAMAIS
     // passer par ce nettoyeur — sa boîte `meta` porte l'image elle-même (cf. ftyp_est_heif).
-    if matches!(sniff_magic(path), Some(Magic::Heif)) {
-        return Prep::Skipped(HEIF_NON_NETTOYABLE);
+    match sniff_magic(path) {
+        Some(Magic::Heif) => return Prep::Skipped(HEIF_NON_NETTOYABLE),
+        Some(Magic::SansNettoyeur) => return Prep::Skipped(FORMAT_SANS_NETTOYEUR), // CR3 sous extension vidéo
+        _ => {}
     }
     match mp4_meta_offsets(path) {
         Err(e) => Prep::Failed(e),
@@ -1150,20 +1177,43 @@ fn clean_zip_inner(path: &Path, out: &Path, kind: ZipDoc) -> Result<bool, String
     let fo = fs::File::create(out).map_err(|e| e.to_string())?;
     let mut zout = zip::ZipWriter::new(fo);
     let mut changed = false;
+    let mut media_restant = MAX_IN_MEMORY; // budget TOTAL d'octets d'images intégrées décompressées
     for i in 0..zin.len() {
         let name = zin
             .by_index_raw(i)
             .map_err(|e| e.to_string())?
             .name()
             .to_string();
+        // Les noms de parties OPC sont insensibles à la casse : comparer en minuscules.
+        let bas = name.to_ascii_lowercase();
+        // Images intégrées : une photo insérée garde son EXIF/GPS d'origine. Les nettoyeurs
+        // d'image du module s'appliquent (audit 2026-11 : on les copiait sans les ouvrir, et le
+        // document était pourtant annoncé « nettoyé »).
+        if ["word/media/", "ppt/media/", "xl/media/", "pictures/"].iter().any(|p| bas.starts_with(p)) {
+            if let Some(propre) = nettoyer_image_integree(&mut zin, i, &mut media_restant)? {
+                zout.start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+                )
+                .map_err(|e| e.to_string())?;
+                zout.write_all(&propre).map_err(|e| e.to_string())?;
+                changed = true;
+                continue;
+            }
+        }
         let replacement = match kind {
-            ZipDoc::Ooxml => match name.as_str() {
-                "docProps/core.xml" => Some(BLANK_CORE),
-                "docProps/app.xml" => Some(BLANK_APP),
-                "docProps/custom.xml" => Some(BLANK_CUSTOM),
+            ZipDoc::Ooxml => match bas.as_str() {
+                "docprops/core.xml" => Some(BLANK_CORE),
+                "docprops/app.xml" => Some(BLANK_APP),
+                "docprops/custom.xml" => Some(BLANK_CUSTOM),
+                // Propriétés « cœur » écrites par System.IO.Packaging / le SDK Open XML, à un
+                // autre emplacement que docProps/core.xml (désigné par _rels/.rels).
+                p if p.starts_with("package/services/metadata/core-properties/") && p.ends_with(".psmdcp") => {
+                    Some(BLANK_CORE)
+                }
                 _ => None,
             },
-            ZipDoc::Odf => match name.as_str() {
+            ZipDoc::Odf => match bas.as_str() {
                 "meta.xml" => Some(BLANK_ODF_META),
                 "settings.xml" => Some(BLANK_ODF_SETTINGS),
                 _ => None,
@@ -1188,6 +1238,39 @@ fn clean_zip_inner(path: &Path, out: &Path, kind: ZipDoc) -> Result<bool, String
     Ok(changed)
 }
 
+/// Plafond d'une image intégrée décompressée (le déclaré peut mentir : on borne la LECTURE).
+const MAX_MEDIA_ENTRY: u64 = 64 * 1024 * 1024;
+
+/// Octets nettoyés d'une image intégrée à un document, `None` si rien à changer ou si le format
+/// n'a pas de nettoyeur. Une image illisible ou démesurée est une ERREUR (le document est alors
+/// envoyé tel quel AVEC un avertissement visible) : jamais « nettoyé » à tort.
+fn nettoyer_image_integree(
+    zin: &mut zip::ZipArchive<fs::File>,
+    i: usize,
+    restant: &mut u64,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let mut e = zin.by_index(i).map_err(|e| e.to_string())?;
+    let nom = e.name().to_string();
+    if e.size() > MAX_MEDIA_ENTRY || e.size() > *restant {
+        return Err(format!("image intégrée trop volumineuse : {nom}"));
+    }
+    let mut b = Vec::with_capacity(e.size() as usize);
+    e.by_ref().take(MAX_MEDIA_ENTRY + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    if b.len() as u64 > MAX_MEDIA_ENTRY {
+        return Err(format!("image intégrée trop volumineuse : {nom}"));
+    }
+    *restant = restant.saturating_sub(b.len() as u64);
+    let cleaner: Cleaner = match sniff_bytes(&b[..b.len().min(SNIFF_LEN)]) {
+        Some(Magic::Jpeg) => clean_jpeg,
+        Some(Magic::Png) => clean_png,
+        Some(Magic::Webp) => clean_webp,
+        Some(Magic::Gif) => clean_gif,
+        _ => return Ok(None),
+    };
+    cleaner(&b).map_err(|er| format!("image intégrée illisible ({nom}) : {er}"))
+}
+
 // ---- Tests (fichiers synthétiques : la logique octet-par-octet est sensible) ----
 
 #[cfg(test)]
@@ -1199,6 +1282,112 @@ mod tests {
         v.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
         v.extend_from_slice(payload);
         v
+    }
+
+    // ---- RÉGRESSIONS de l'audit 2026-11 (reproduites en sandbox avant correction) ----
+
+    fn dossier_audit() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join("gl-regress-meta");
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn un_format_a_metadonnees_sans_nettoyeur_ne_part_jamais_en_silence() {
+        let d = dossier_audit();
+        let tiff = [b"II*\0".as_slice(), &[8u8, 0, 0, 0], b"GPS-SECRET"].concat();
+        let psd = [b"8BPS".as_slice(), b"\0\x01", b"XMP-SECRET"].concat();
+        let aiff = [b"FORM".as_slice(), &[0u8, 0, 0, 4], b"AIFF"].concat();
+        let cr3 = [mp4_box(b"ftyp", b"crx \0\0\0\x01crx isom"), mp4_box(b"mdat", &[5u8; 8])].concat();
+        for (nom, octets) in [
+            ("photo.pef", tiff.clone()),
+            ("sans_extension", tiff.clone()),
+            ("image.psd", psd.clone()),
+            ("son.aif2", aiff.clone()),
+            ("photo_cr3_sans_extension", cr3.clone()),
+            ("photo_cr3.mp4", cr3.clone()), // extension vidéo mensongère
+        ] {
+            let p = d.join(nom);
+            fs::write(&p, &octets).unwrap();
+            let r = prepare(&p);
+            let _ = fs::remove_file(&p);
+            match r {
+                Prep::Skipped(_) => {}
+                Prep::Cleaned(t) => {
+                    let _ = fs::remove_file(t);
+                    panic!("{nom} : annoncé nettoyé alors que son EXIF/GPS reste");
+                }
+                _ => panic!("{nom} : un avertissement VISIBLE (Skipped) est attendu"),
+            }
+        }
+    }
+
+    fn docx_audit(nom: &str, avec_app: bool, image: &[u8]) -> std::path::PathBuf {
+        use std::io::Write;
+        let src = dossier_audit().join(nom);
+        let mut w = zip::ZipWriter::new(fs::File::create(&src).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("[Content_Types].xml", o).unwrap();
+        w.write_all(b"<Types/>").unwrap();
+        if avec_app {
+            w.start_file("docProps/app.xml", o).unwrap();
+            w.write_all(b"<Properties><Application>X</Application></Properties>").unwrap();
+        }
+        w.start_file("package/services/metadata/core-properties/a.psmdcp", o).unwrap();
+        w.write_all(b"<cp:coreProperties><dc:creator>SECRET-AUTHOR</dc:creator></cp:coreProperties>").unwrap();
+        w.start_file("word/media/image1.jpeg", o).unwrap();
+        w.write_all(image).unwrap();
+        w.start_file("word/document.xml", o).unwrap();
+        w.write_all(b"<w:document>texte</w:document>").unwrap();
+        w.finish().unwrap();
+        src
+    }
+
+    #[test]
+    fn un_docx_nettoye_ne_garde_ni_les_proprietes_relocalisees_ni_l_exif_des_images() {
+        use std::io::Read;
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend(seg(0xE1, b"Exif\0\0GPS-SECRET"));
+        jpg.extend(seg(0xDA, &[1, 2]));
+        jpg.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        // Avec ET sans docProps/app.xml : avant, le second cas partait « Untouched », sans événement.
+        for (nom, avec_app) in [("rapport_a.docx", true), ("rapport_b.docx", false)] {
+            let src = docx_audit(nom, avec_app, &jpg);
+            match prepare(&src) {
+                Prep::Cleaned(tmp) => {
+                    let mut z = zip::ZipArchive::new(fs::File::open(&tmp).unwrap()).unwrap();
+                    let mut psm = String::new();
+                    z.by_name("package/services/metadata/core-properties/a.psmdcp").unwrap().read_to_string(&mut psm).unwrap();
+                    assert!(!psm.contains("SECRET-AUTHOR"), "{nom} : auteur resté dans le .psmdcp");
+                    let mut img = Vec::new();
+                    z.by_name("word/media/image1.jpeg").unwrap().read_to_end(&mut img).unwrap();
+                    assert!(!img.windows(10).any(|w| w == b"GPS-SECRET"), "{nom} : GPS resté dans l'image");
+                    assert_eq!(&img[..2], &[0xFF, 0xD8], "l'image reste un JPEG");
+                    let mut doc = String::new();
+                    z.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
+                    assert!(doc.contains("texte"), "le contenu du document est intact");
+                    let _ = fs::remove_file(tmp);
+                }
+                _ => panic!("{nom} : Cleaned attendu"),
+            }
+            let _ = fs::remove_file(src);
+        }
+    }
+
+    #[test]
+    fn un_docx_a_image_illisible_n_est_jamais_annonce_nettoye() {
+        // JPEG tronqué : mieux vaut un échec VISIBLE qu'un « nettoyé » mensonger.
+        let src = docx_audit("rapport_c.docx", true, &[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, 0x00]);
+        let r = prepare(&src);
+        let _ = fs::remove_file(&src);
+        match r {
+            Prep::Failed(_) => {}
+            Prep::Cleaned(t) => {
+                let _ = fs::remove_file(t);
+                panic!("image illisible mais document annoncé nettoyé");
+            }
+            _ => panic!("Failed (avertissement visible) attendu"),
+        }
     }
 
     #[test]

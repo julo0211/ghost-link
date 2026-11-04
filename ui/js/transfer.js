@@ -346,10 +346,15 @@ export function initTransfer() {
         const p = e.payload;
         if (p.status === "cleaned")
             log("🧹 Métadonnées retirées avant envoi : " + p.name);
-        else if (p.status === "skipped")
-            log("⚠️ Métadonnées NON retirées (" + (p.info || "format non pris en charge") + ") — fichier envoyé tel quel : " + p.name);
-        else
-            log("⚠️ Nettoyage des métadonnées échoué (" + (p.info || "?") + ") — fichier envoyé tel quel : " + p.name);
+        else {
+            const raison = p.status === "skipped" ? p.info || "format non pris en charge" : "nettoyage échoué : " + (p.info || "?");
+            log("⚠️ Métadonnées NON retirées (" + raison + ") — fichier envoyé tel quel : " + p.name);
+            // Promesse de confidentialité : l'avertissement doit être VU, et avant que les octets ne
+            // partent (ils ne partent qu'après l'acceptation du pair : « Annuler » reste possible).
+            // Il n'allait que dans le Journal, rangé dans les Réglages fermés (audit 2026-11).
+            notifier("⚠️ « " + p.name + " » : métadonnées (GPS, auteur, appareil…) NON retirées (" + raison +
+                "). Le fichier sera envoyé tel quel — clique « Annuler » dans la zone d'envoi si ce n'est pas voulu.");
+        }
     });
     listen("ghost-send-progress", (e) => {
         const { sent, size } = e.payload;
