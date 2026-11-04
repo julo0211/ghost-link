@@ -333,6 +333,13 @@ fn set_only_friends(state: State<'_, Net>, on: bool) {
     net::set_only_friends(&state.settings, on);
 }
 
+/// Réglage « amis uniquement » PERSISTÉ côté Rust (access.json). L'UI le relit au démarrage
+/// quand son stockage local est vide, au lieu d'écraser Rust avec « désactivé ».
+#[tauri::command]
+fn get_only_friends(state: State<'_, Net>) -> bool {
+    state.settings.only_friends.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[tauri::command]
 fn set_friends(state: State<'_, Net>, codes: Vec<String>) {
     net::set_friends(&state.settings, codes);
@@ -823,7 +830,7 @@ fn main() {
             group_call_start, group_call_stop, group_call_mute, group_call_sync, group_call_volume, voice_presence, screen_audio_start, screen_audio_stop, screen_audio_gain, send_signal, send_gfile,
             video_share_start, video_share_stop, video_receive_attach, video_list_monitors, video_list_windows,
             fingerprint, app_version, check_update, install_update, set_download_dir,
-            get_download_dir, set_only_friends, set_friends, voice_test_start, voice_test_stop,
+            get_download_dir, set_only_friends, get_only_friends, set_friends, voice_test_start, voice_test_stop,
             call_start, call_stop, call_set_mute, list_audio_devices, set_audio_input,
             set_audio_output, respond_incoming, respond_file, respond_gfile, disconnect, cancel_send, cancel_recv, set_streams
         ])

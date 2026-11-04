@@ -2,7 +2,7 @@
 // identité + réglages + mises à jour + thème ici, le reste délégué aux init*().
 import { invoke, listen } from "./tauri.js";
 import { $, log, playPing, unlockAudio } from "./dom.js";
-import { S, loadGroups, friendsOnly, pushFriendsToBackend, resetGains } from "./state.js";
+import { S, loadGroups, friendsOnly, pushFriendsToBackend, pushFriendsAuDemarrage, resetGains } from "./state.js";
 import { showTab, initSession, paintConvoUnread } from "./session.js";
 import { initCall } from "./call.js";
 import { initFriends, renderFriends, loadFingerprints, showFp, refreshPresence } from "./friends.js";
@@ -296,10 +296,25 @@ invoke("get_download_dir")
 })
     .catch(() => { });
 (function () {
-    const on = localStorage.getItem("ghostlink_onlyfriends") === "1";
-    $("#setOnlyFriends").checked = on;
-    pushFriendsToBackend();
-    invoke("set_only_friends", { on }).catch(() => { });
+    // Rust (access.json) est la source de vérité PERSISTÉE : on ne l'écrase que si le stockage
+    // local contient réellement un choix. Clé absente (première exécution, ou stockage WebView
+    // perdu alors que access.json survit) : on RELIT l'état de Rust au lieu de lui imposer
+    // « désactivé » + « aucun ami » — ce qui rouvrait silencieusement la porte (audit 2026-11).
+    const brut = localStorage.getItem("ghostlink_onlyfriends");
+    $("#setOnlyFriends").checked = brut === "1";
+    pushFriendsAuDemarrage();
+    if (brut !== null) {
+        invoke("set_only_friends", { on: brut === "1" }).catch(() => { });
+    }
+    else {
+        invoke("get_only_friends")
+            .then((on) => {
+            $("#setOnlyFriends").checked = on;
+            if (on)
+                localStorage.setItem("ghostlink_onlyfriends", "1");
+        })
+            .catch(() => { });
+    }
 })();
 // Chromium peut créer un AudioContext « suspended » tant qu'aucun geste utilisateur n'a eu
 // lieu, et l'app ne joue par ailleurs AUCUN son via la WebView (tout passe par cpal côté

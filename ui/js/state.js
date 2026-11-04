@@ -130,6 +130,20 @@ export function pushFriendsToBackend() {
     const codes = loadFriends().map((f) => f.code);
     invoke("set_friends", { codes }).catch(() => { });
 }
+/** Au DÉMARRAGE seulement. Avant, on poussait la liste du stockage local même quand elle
+ *  n'existait pas : si le stockage de la WebView était perdu (profil WebView2 réinitialisé,
+ *  désinstallation avec suppression des données) alors que access.json et identity.key
+ *  survivaient, la liste d'amis persistée côté Rust était remplacée par « vide » — audit 2026-11. */
+export function pushFriendsAuDemarrage() {
+    try {
+        if (localStorage.getItem(FKEY) === null)
+            return;
+    }
+    catch {
+        return;
+    }
+    pushFriendsToBackend();
+}
 // ===== Identité de conversation : UN seul résolveur de libellé de pair =====
 /** Un code n'est persistable que s'il est PERMANENT. Les codes d'ami et de membre de
  *  groupe le sont par construction (le mesh dial toujours via net.perm) ; S.currentPeer
