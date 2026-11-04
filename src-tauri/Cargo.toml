@@ -34,6 +34,9 @@ lopdf = "0.34"
 # zopfli (+bumpalo), inutile pour écrire quelques petites entrées XML de remplacement.
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 base64 = "0.22.1"
+# Déjà tirée par tauri-plugin-updater : on l'utilise en direct pour lire le « trusted comment »
+# EXACTEMENT comme le vérificateur (voir signed_file_name).
+minisign-verify = "0.2"
 # Effacement des copies de la clé d'identité en RAM (net.rs). Crate minuscule, sans
 # dépendance transitive : aucun risque de conflit avec le sha2 épinglé par iroh.
 zeroize = "1"

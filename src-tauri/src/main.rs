@@ -656,14 +656,24 @@ fn app_version(app: tauri::AppHandle) -> String {
 /// `signature || trusted_comment`) : il est AUTHENTIFIÉ, donc infalsifiable sans la clé
 /// privée. Format produit par tauri :
 ///   `trusted comment: timestamp:1784937538\tfile:ghost-link_0.36.1_x64-setup.exe`
+///
+/// ⚠️ On lit ce commentaire avec `minisign_verify::Signature::decode`, c'est-à-dire EXACTEMENT
+/// comme le vérificateur du plugin. Jusqu'en v0.38.2 on prenait « la première ligne qui
+/// commence par `trusted comment:` » : or la ligne 1 d'une signature minisign (le « untrusted
+/// comment ») est acceptée telle quelle par le vérificateur et n'est PAS couverte par la
+/// signature. Quiconque pouvait publier un `latest.json` y plaçait un faux nom
+/// (`…_99.0.0_…`) sur la vraie signature d'un ancien installeur : le contrôle anti-rejeu
+/// passait, et la signature restait valide (reproduit en sandbox, voir AUDIT 2026-11).
 fn signed_file_name(signature_b64: &str) -> Option<String> {
     use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD
         .decode(signature_b64.trim())
         .ok()?;
     let txt = String::from_utf8(raw).ok()?;
-    let line = txt.lines().find(|l| l.starts_with("trusted comment:"))?;
-    line.split('\t')
+    // Illisible pour le vérificateur => le plugin refusera aussi l'installation : rien à lier.
+    let sig = minisign_verify::Signature::decode(&txt).ok()?;
+    sig.trusted_comment()
+        .split('\t')
         .find_map(|f| f.trim().strip_prefix("file:"))
         .map(|s| s.trim().to_string())
 }
@@ -1006,6 +1016,27 @@ mod tests {
         let fichier = signed_file_name(SIG_REELLE).unwrap();
         assert!(!fichier.contains("99.0.0"), "le rejeu doit être refusé");
         assert!(fichier.contains("0.36.1"), "la version légitime doit passer");
+    }
+
+    /// RÉGRESSION (audit 2026-11) : la ligne 1 d'une signature minisign n'est pas signée.
+    /// Y placer « trusted comment: …_99.0.0_… » ne doit ni faire lire ce nom, ni faire sauter
+    /// le contrôle : seule la ligne 3, authentifiée, compte.
+    #[test]
+    fn une_ligne1_falsifiee_ne_change_ni_le_nom_lu_ni_le_controle() {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD;
+        let brut = String::from_utf8(b.decode(SIG_REELLE).unwrap()).unwrap();
+        let l: Vec<&str> = brut.lines().collect();
+        assert_eq!(l.len(), 4);
+        for ligne1 in [
+            "trusted comment: timestamp:1\tfile:ghost-link_99.0.0_x64-setup.exe",
+            "trusted comment: x", // variante qui faisait SAUTER le contrôle (aucun champ file:)
+        ] {
+            let forgee = format!("{ligne1}\n{}\n{}\n{}", l[1], l[2], l[3]);
+            let nom = signed_file_name(&b.encode(forgee.as_bytes()));
+            assert_eq!(nom.as_deref(), Some("ghost-link_0.36.1_x64-setup.exe"), "ligne 1 : {ligne1}");
+            assert!(!super::nom_signe_correspond(nom.as_deref().unwrap(), "99.0.0"));
+        }
     }
 
     #[test]
