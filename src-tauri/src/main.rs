@@ -343,6 +343,8 @@ fn get_only_friends(state: State<'_, Net>) -> bool {
 #[tauri::command]
 fn set_friends(state: State<'_, Net>, codes: Vec<String>) {
     net::set_friends(&state.settings, codes);
+    // Retirer un ami doit aussi couper sa connexion de groupe déjà ouverte.
+    net::couper_maillage_non_amis(state.inner());
 }
 
 #[tauri::command]

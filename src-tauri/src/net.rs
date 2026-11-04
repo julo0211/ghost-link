@@ -654,6 +654,32 @@ pub fn set_friends(settings: &Settings, codes: Vec<String>) {
     save_access(settings);
 }
 
+/// Ferme les connexions de maillage de tout pair qui n'est PAS dans `amis`. Renvoie leur nombre.
+///
+/// Le maillage de groupe est réservé aux amis, mais ce contrôle n'avait lieu qu'une fois, à
+/// l'accept : retirer un ami remplaçait la liste sans toucher à sa connexion déjà ouverte, que
+/// le keep-alive de 10 s maintenait indéfiniment — messages, appels, vidéo et offres de
+/// fichiers continuaient d'arriver (reproduit en sandbox, audit 2026-11). On ne retire pas
+/// l'entrée de la table : `run_mesh_conn` la retire et émet `ghost-mesh-down` en voyant la
+/// connexion se fermer, ce qui prévient l'UI.
+fn couper_non_amis_du_maillage(mesh: &Mesh, amis: &HashSet<String>) -> usize {
+    let m = mesh.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for (code, e) in m.iter() {
+        if !amis.contains(code) {
+            e.conn.close(0u32.into(), b"not-a-friend");
+            n += 1;
+        }
+    }
+    n
+}
+
+/// À appeler après chaque mise à jour de la liste d'amis (voir `couper_non_amis_du_maillage`).
+pub fn couper_maillage_non_amis(net: &Net) -> usize {
+    let amis = net.settings.friends.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    couper_non_amis_du_maillage(&net.mesh, &amis)
+}
+
 /// Réponse de l'utilisateur à une offre de fichier entrante (true = accepter, false = refuser).
 pub fn respond_file(settings: &Settings, id: u64, accept: bool) {
     if let Some(tx) = settings.file_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
@@ -1160,6 +1186,11 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
 /// connexion apparaisse plutôt que d'en ouvrir une 2ᵉ (qui fermerait la 1ʳᵉ et
 /// pouvait faire perdre l'invitation portée par cette connexion).
 async fn ensure_mesh(net: &Net, code: &str) -> anyhow::Result<Connection> {
+    // Même règle que `GroupHandler::accept` : le maillage est réservé aux amis, dans les DEUX
+    // sens. Les invitations en attente (`pinv`) relançaient ce dial vers un ex-ami.
+    if !net.settings.friends.lock().unwrap_or_else(|e| e.into_inner()).contains(code.trim()) {
+        anyhow::bail!("ce pair n'est pas dans tes amis : maillage de groupe refusé");
+    }
     if let Some(e) = net.mesh.lock().unwrap_or_else(|e| e.into_inner()).get(code) {
         return Ok(e.conn.clone());
     }
@@ -1225,6 +1256,10 @@ pub async fn open_group(net: &Net, members: Vec<String>) {
     for code in members {
         let code = code.trim().to_string();
         if code.is_empty() {
+            continue;
+        }
+        // Amis seulement (comme l'accept) : l'UI filtre déjà, mais Rust ne doit pas s'y fier.
+        if !net.settings.friends.lock().unwrap_or_else(|e| e.into_inner()).contains(&code) {
             continue;
         }
         // Sauter si déjà connecté OU déjà en cours de connexion (garde anti double-dial).
@@ -3115,6 +3150,26 @@ mod tests {
         assert_eq!(a_garde_x, ida < idb, "la connexion gardée est celle du plus petit identifiant");
         a.close().await;
         b.close().await;
+    }
+
+    /// RÉGRESSION (audit 2026-11) : retirer un ami coupe sa connexion de groupe ouverte ; un ami
+    /// conservé n'est pas touché.
+    #[tokio::test]
+    async fn retirer_un_ami_coupe_sa_connexion_de_maillage() {
+        let (a, b, c) = (ep_local().await, ep_local().await, ep_local().await);
+        let (ida, idb, idc) = (a.id().to_string(), b.id().to_string(), c.id().to_string());
+        let (vers_b, _b) = relier(&a, &b).await;
+        let (vers_c, _c) = relier(&a, &c).await;
+        let mesh = super::Mesh::default();
+        assert!(super::mesh_admit(&mesh, &idb, &vers_b, true, &ida).is_some());
+        assert!(super::mesh_admit(&mesh, &idc, &vers_c, true, &ida).is_some());
+        let amis: std::collections::HashSet<String> = [idc.clone()].into_iter().collect(); // B retiré
+        assert_eq!(super::couper_non_amis_du_maillage(&mesh, &amis), 1);
+        assert!(vers_b.close_reason().is_some(), "l'ex-ami doit être déconnecté");
+        assert!(vers_c.close_reason().is_none(), "l'ami conservé ne doit pas l'être");
+        a.close().await;
+        b.close().await;
+        c.close().await;
     }
 
     #[tokio::test]

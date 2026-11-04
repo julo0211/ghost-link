@@ -1,7 +1,7 @@
 // Carnet d'amis : rendu, présence, empreintes, demandes d'ami mutuelles.
 import { invoke, listen } from "./tauri.js";
 import { $, log, shortId, playPing } from "./dom.js";
-import { S, loadFriends, saveFriends, pushFriendsToBackend, myName, memberName, ensureFpLabel, fpLabel, loadAliases, setAlias, relabelPeer, } from "./state.js";
+import { S, loadFriends, saveFriends, pushFriendsToBackend, PINV, myName, memberName, ensureFpLabel, fpLabel, loadAliases, setAlias, relabelPeer, } from "./state.js";
 import { showTab } from "./session.js";
 /** Édition EN LIGNE d'un surnom local : le libellé devient un <input>. Entrée valide,
  *  Échap annule, la perte de focus valide.
@@ -129,6 +129,17 @@ function removeFriend(code) {
     // Par CODE (pas par index) : un index capté au rendu peut être périmé si la liste
     // a été re-rendue entre-temps → on supprimait le mauvais ami et la cible restait.
     saveFriends(loadFriends().filter((f) => f.code !== code));
+    // Les invitations de groupe EN ATTENTE pour cet ami étaient relancées toutes les 60 s : elles
+    // rouvraient une connexion vers lui et lui renvoyaient l'identifiant et la liste du groupe
+    // (audit 2026-11). Rust refuse désormais ce dial, mais autant ne plus réessayer.
+    try {
+        const a = JSON.parse(localStorage.getItem(PINV) || "[]");
+        if (Array.isArray(a))
+            localStorage.setItem(PINV, JSON.stringify(a.filter((x) => x && x.member !== code)));
+    }
+    catch {
+        /* stockage illisible : rien à purger */
+    }
     renderFriends();
     pushFriendsToBackend();
 }
