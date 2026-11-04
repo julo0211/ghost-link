@@ -846,16 +846,37 @@ static IMG_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 
 /// Réservation RAII : le budget est rendu quoi qu'il arrive (fin normale, `?`, panique).
 /// Un fetch_add/fetch_sub manuel oublierait forcément un des chemins de sortie.
-struct ImgBudget(u64);
+struct ImgBudget(u64, Arc<AtomicU64>);
+
+/// Part du budget global qu'UNE connexion peut tenir en vol : 24 Mio = une image de 8 Mio
+/// (réservée ×3). Sans ce plafond, un seul pair qui annonce quatre images de 8 Mio puis se tait
+/// occupait les 96 Mio pendant 30 s, puis recommençait : toutes les images des autres pairs
+/// étaient refusées en silence (reproduit en sandbox, audit 2026-11). Le plafond est par
+/// connexion (`run_conn`, `run_mesh_conn`) : il en faut quatre pour assécher le budget global.
+const MAX_IMG_PAR_CONNEXION: u64 = 24 * 1024 * 1024;
+
 impl ImgBudget {
-    fn acquire(n: u64) -> Option<Self> {
+    fn acquire(n: u64, quota_connexion: &Arc<AtomicU64>) -> Option<Self> {
+        // 1) quota de la connexion
+        let mut q = quota_connexion.load(Ordering::SeqCst);
+        loop {
+            if q + n > MAX_IMG_PAR_CONNEXION {
+                return None;
+            }
+            match quota_connexion.compare_exchange(q, q + n, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(c) => q = c,
+            }
+        }
+        // 2) budget global (rendre le quota si on échoue ici)
         let mut cur = IMG_INFLIGHT.load(Ordering::SeqCst);
         loop {
             if cur + n > MAX_IMG_INFLIGHT {
+                quota_connexion.fetch_sub(n, Ordering::SeqCst);
                 return None;
             }
             match IMG_INFLIGHT.compare_exchange(cur, cur + n, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(ImgBudget(n)),
+                Ok(_) => return Some(ImgBudget(n, quota_connexion.clone())),
                 Err(c) => cur = c,
             }
         }
@@ -864,19 +885,23 @@ impl ImgBudget {
 impl Drop for ImgBudget {
     fn drop(&mut self) {
         IMG_INFLIGHT.fetch_sub(self.0, Ordering::SeqCst);
+        self.1.fetch_sub(self.0, Ordering::SeqCst);
     }
 }
 
 /// Lit une image inline : borne unitaire AVANT allocation, puis réservation du budget
 /// global tenue jusqu'à la fin du traitement (l'appelant garde la garde dans son tuple).
-async fn read_img_bytes<R: AsyncReadExt + Unpin>(recv: &mut R) -> anyhow::Result<(Vec<u8>, ImgBudget)> {
+async fn read_img_bytes<R: AsyncReadExt + Unpin>(
+    recv: &mut R,
+    quota_connexion: &Arc<AtomicU64>,
+) -> anyhow::Result<(Vec<u8>, ImgBudget)> {
     let mut l = [0u8; 4];
     recv.read_exact(&mut l).await?;
     let n = u32::from_be_bytes(l) as usize;
     if n == 0 || n > MAX_IMG_WIRE {
         anyhow::bail!("image trop grande"); // borne AVANT alloc
     }
-    let budget = ImgBudget::acquire(n as u64 * 3)
+    let budget = ImgBudget::acquire(n as u64 * 3, quota_connexion)
         .ok_or_else(|| anyhow::anyhow!("trop d'images en vol"))?;
     let mut b = vec![0u8; n];
     // Délai OBLIGATOIRE : le budget est retenu pendant toute la lecture. Sans lui, un pair
@@ -980,6 +1005,7 @@ async fn recv_video_frames(
 async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx: VideoRx, peer: String, connection: Connection, token: u64) {
     let _ = app.emit("ghost-mesh-up", &peer);
     let inbounds: Inbounds = Arc::new(StdMutex::new(HashMap::new()));
+    let quota_img: Arc<AtomicU64> = Arc::new(AtomicU64::new(0)); // images en vol de CETTE connexion
 
     // Flux UNI-directionnels entrants : vidéo native (GKIND_VIDEO). Tâche sœur de la
     // boucle bi ci-dessous, abandonnée quand la connexion tombe (uni_task.abort()).
@@ -1032,6 +1058,7 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
                 let from = peer.clone();
                 let settings = settings.clone();
                 let inbounds = inbounds.clone();
+                let quota_img = quota_img.clone();
                 tokio::spawn(async move {
                     let mut kind = [0u8; 1];
                     if recv.read_exact(&mut kind).await.is_err() {
@@ -1096,7 +1123,7 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
                             if !mime_ok(&mime) {
                                 anyhow::bail!("mime refusé");
                             }
-                            let (data, budget) = read_img_bytes(&mut recv).await?;
+                            let (data, budget) = read_img_bytes(&mut recv, &quota_img).await?;
                             Ok((gid, author, name, mime, data, budget))
                         }
                         .await;
@@ -2167,6 +2194,7 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
     }
     let _ = app.emit("ghost-connected", &peer);
     let inbounds: Inbounds = Arc::new(StdMutex::new(HashMap::new()));
+    let quota_img: Arc<AtomicU64> = Arc::new(AtomicU64::new(0)); // images en vol de CETTE session
 
     #[allow(clippy::while_let_loop)]
     loop {
@@ -2174,6 +2202,7 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
             Ok((mut send, mut recv)) => {
                 let a = app.clone();
                 let cancel = recv_cancel.clone();
+                let quota_img = quota_img.clone();
                 let settings = settings.clone();
                 let inbounds = inbounds.clone();
                 // Identité AUTHENTIFIÉE du pair (remote_id, garantie par le TLS d'iroh).
@@ -2222,7 +2251,7 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
                             if !mime_ok(&mime) {
                                 anyhow::bail!("mime refusé");
                             }
-                            let (data, budget) = read_img_bytes(&mut recv).await?;
+                            let (data, budget) = read_img_bytes(&mut recv, &quota_img).await?;
                             Ok((author, name, mime, data, budget))
                         }
                         .await;
@@ -3150,6 +3179,46 @@ mod tests {
         assert_eq!(a_garde_x, ida < idb, "la connexion gardée est celle du plus petit identifiant");
         a.close().await;
         b.close().await;
+    }
+
+    /// RÉGRESSION (audit 2026-11) : une connexion ne peut tenir qu'une part du budget d'images.
+    /// Avant, quatre annonces muettes de 8 Mio d'un seul pair occupaient les 96 Mio et toutes
+    /// les images des autres pairs étaient refusées.
+    #[tokio::test]
+    async fn une_connexion_ne_peut_pas_monopoliser_le_budget_d_images() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let huit = (8u32 * 1024 * 1024).to_be_bytes();
+        let hostile: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        // Le pair hostile annonce 8 Mio (24 Mio réservés) puis se tait.
+        let (mut w1, mut r1) = tokio::io::duplex(64);
+        w1.write_all(&huit).await.unwrap();
+        let q = hostile.clone();
+        let t1 = tokio::spawn(async move { super::read_img_bytes(&mut r1, &q).await.map(|(b, _g)| b.len()) });
+        let t = std::time::Instant::now();
+        while hostile.load(SeqCst) < super::MAX_IMG_PAR_CONNEXION {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "réservation jamais prise");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Une 2e annonce du MÊME pair est refusée sur-le-champ...
+        let (mut w2, mut r2) = tokio::io::duplex(64);
+        w2.write_all(&huit).await.unwrap();
+        let e2 = super::read_img_bytes(&mut r2, &hostile).await.err().expect("refusée").to_string();
+        assert!(e2.contains("trop d'images en vol"), "{e2}");
+        // ... mais l'image légitime d'une AUTRE connexion passe.
+        let autre: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let (mut w3, mut r3) = tokio::io::duplex(4096);
+        w3.write_all(&1024u32.to_be_bytes()).await.unwrap();
+        w3.write_all(&[9u8; 1024]).await.unwrap();
+        let (octets, garde) = super::read_img_bytes(&mut r3, &autre).await.expect("l'autre pair doit passer");
+        assert_eq!(octets.len(), 1024);
+        drop(garde);
+        assert_eq!(autre.load(SeqCst), 0, "le quota est rendu");
+        // Le pair hostile se déconnecte : sa réservation est rendue.
+        drop(w1);
+        assert!(t1.await.unwrap().is_err());
+        assert_eq!(hostile.load(SeqCst), 0);
     }
 
     /// RÉGRESSION (audit 2026-11) : retirer un ami coupe sa connexion de groupe ouverte ; un ami
