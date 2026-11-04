@@ -279,6 +279,14 @@ export function initFriends() {
     listen("ghost-freq", (e) => {
         if (!S.currentPeer)
             return;
+        // Une demande est DÉJÀ affichée : on ne la remplace pas. « Accepter » valide ce que S.pending*
+        // contient AU CLIC ; un FREQ reçu entre l'affichage et le clic changeait le code inscrit
+        // dans la liste blanche sans que l'empreinte vérifiée de vive voix ne soit celle-là
+        // (audit 2026-11).
+        if (!$("#freqBanner").classList.contains("hidden") && S.pendingFreqCode) {
+            log("Demande d'ami ignorée : une autre est déjà affichée (réponds-y d'abord).");
+            return;
+        }
         S.pendingFreqName = e.payload && e.payload.name ? e.payload.name : "";
         // Enregistrer le code PERMANENT de l'autre (pas l'éphémère de la connexion).
         S.pendingFreqCode = e.payload && e.payload.code ? e.payload.code : S.currentPeer;

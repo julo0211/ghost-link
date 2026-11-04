@@ -2376,7 +2376,12 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
 
                     // KIND_FILE (flux de contrôle d'un transfert multi-flux) :
                     // [u64 id][u16 nom_len][nom][u64 taille][32 hash][u8 nflux]
-                    cancel.store(false, Ordering::SeqCst);
+                    // NE PAS effacer ici l'annulation de l'utilisateur : ce code s'exécute pour
+                    // CHAQUE flux KIND_FILE du pair, avant l'analyse de l'entête et avant tout
+                    // consentement. Un pair qui ouvrait des flux d'un octet (0x01) pendant un
+                    // transfert annulé effaçait l'annulation avant que la boucle de réception
+                    // (60 ms) ne la lise : le fichier arrivait quand même (audit 2026-11). Elle
+                    // n'est remise à zéro qu'APRÈS l'acceptation d'une offre, plus bas.
                     let header: anyhow::Result<(u64, String, u64, [u8; 32])> = async {
                         let mut b8 = [0u8; 8];
                         AsyncReadExt::read_exact(&mut recv, &mut b8).await?;
@@ -2437,6 +2442,9 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
                         return;
                     }
                     let _ = AsyncWriteExt::write_all(&mut send, &[1u8]).await;
+                    // L'utilisateur vient d'ACCEPTER cette offre : une annulation d'un transfert
+                    // précédent ne doit pas tuer celui-ci (voir plus haut).
+                    cancel.store(false, Ordering::SeqCst);
 
                     let dir = settings.recv_dir();
                     // Pré-allouer : les flux écrivent à leur offset. Jamais d'écrasement.

@@ -80,3 +80,20 @@
 - [ ] `.\scripts\release.ps1` sur une version déjà publiée (sans monter la version) → refus immédiat,
       AVANT la compilation signée.
 - [ ] Depuis une 0.37.3 installée, la mise à jour vers 0.38.0 est proposée et s'installe.
+
+## 6. Correctifs de l'audit 2026-11 (v0.38.3) — à vérifier à deux instances
+Chacun a un test unitaire quand c'était possible ; ces cas, eux, n'en ont pas.
+- [ ] **Annuler une réception** : B envoie un gros fichier à A, A accepte puis clique « Annuler ». Le fichier
+      doit s'arrêter et disparaître (avant : un pair pouvait défaire l'annulation avec des flux parasites).
+- [ ] **Demande d'ami** : pendant que la bannière « veut t'ajouter en ami » de A est ouverte, B renvoie une
+      demande ; A clique Accepter → c'est le code/l'empreinte AFFICHÉS qui entrent (la 2ᵉ demande est ignorée,
+      visible dans le Journal).
+- [ ] **« Amis uniquement » au démarrage** : activer la case, fermer l'appli, vider le stockage de la WebView
+      (dossier `%LOCALAPPDATA%\computer.ghostlink.app`) mais PAS `%APPDATA%\ghost-link`, relancer → la case reste
+      cochée (relue depuis Rust) et le filtre reste actif.
+- [ ] **Retirer un ami en groupe** : A et B dans un groupe, connectés. A retire B de ses amis → B passe « hors
+      ligne » chez A tout de suite, et ne reçoit plus les messages de groupe de A.
+- [ ] **Envoi d'un `.heic` / `.tif` / `.docx` avec photo** : bannière visible « métadonnées NON retirées »
+      (heic/tif) ; pour le .docx, la photo reçue n'a plus de GPS (tester avec un outil EXIF).
+- [ ] **Mises à jour** : rien à tester à la main (test unitaire) ; vérifier seulement qu'une vraie mise à jour
+      est toujours proposée et installée depuis 0.38.2.
