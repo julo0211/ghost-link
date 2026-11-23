@@ -93,6 +93,11 @@ seule issue serait de demander à chaque utilisateur de réinstaller à la main.
    ⚠️ **Ne jamais republier un numéro déjà distribué** : l'updater compare les versions, pas les
    binaires. Une seconde `0.35.0` ne pourrait pas atteindre les clients déjà en `0.35.0`.
 
+   ⚠️ **Publier depuis `main`.** `scripts/release.ps1` commite sur la branche courante, mais **pousse
+   `main`** et crée la release sur la tête de `main` (aucun `--target`) : lancé depuis une autre
+   branche, il publie un binaire dont le code n'est pas dans le tag. Fusionne d'abord
+   (`git switch main ; git merge --ff-only <branche>`), puis lance le script.
+
 2. **Build signé** : `.\scripts\build-signed.ps1`
 
 3. **Générer `latest.json`** (les URLs pointent vers la dernière release GitHub) :
