@@ -2,7 +2,7 @@
   "name": "ghost-link-ui",
   "private": true,
   "type": "module",
-  "version": "0.38.3",
+  "version": "0.38.4",
   "description": "Frontend TypeScript de ghost link (compilé vers ui/js).",
   "scripts": {
     "build": "tsc",
