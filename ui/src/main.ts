@@ -295,17 +295,18 @@ invoke("get_download_dir")
     $<HTMLInputElement>("#setDir").value = d;
   })
   .catch(() => {});
-// Avis sur l'identité (recréée, temporaire, non enregistrée) : décidé par Rust au démarrage, AVANT
-// que la WebView existe — on le LIT ici (un événement serait parti dans le vide). Il doit se VOIR :
-// sans lui, on ne saurait pas que ce n'est plus l'identité attendue (le Journal est dans les
-// Réglages, fermés par défaut — leçon n° 7).
-invoke("identity_notice")
+// Avis de démarrage (identité recréée ou temporaire, dossier de réception écarté…) : décidés par Rust
+// AVANT que la WebView existe — on les LIT ici (un événement serait parti dans le vide). Ils doivent
+// se VOIR : sans eux, on ne saurait pas que ce n'est plus la configuration attendue (le Journal est
+// dans les Réglages, fermés par défaut — leçon n° 7). Une seule bannière : un `notifier` écraserait
+// le précédent.
+invoke("startup_notices")
   .then((avis) => {
-    if (!avis) return;
-    log("⚠️ " + avis);
-    notifier("⚠️ " + avis);
+    if (avis.length === 0) return;
+    for (const a of avis) log("⚠️ " + a);
+    notifier(avis.map((a) => "⚠️ " + a).join("  "));
   })
-  .catch((e) => log("Avis d'identité illisible : " + e));
+  .catch((e) => log("Avis de démarrage illisibles : " + e));
 (function () {
   // Rust (access.json) est la source de vérité PERSISTÉE : on ne l'écrase que si le stockage
   // local contient réellement un choix. Clé absente (première exécution, ou stockage WebView

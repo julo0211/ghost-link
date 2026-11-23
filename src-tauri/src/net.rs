@@ -353,10 +353,10 @@ pub struct Net {
     pub mesh: Mesh,
     pub connecting: Connecting,
     pub video_rx: VideoRx,
-    /// Avis sur l'identité permanente à montrer au démarrage (recréée, temporaire, non
-    /// enregistrée), décidé AVANT que la WebView existe : l'UI le lit par la commande
-    /// `identity_notice` (un événement émis ici serait parti dans le vide).
-    pub identity_notice: Option<String>,
+    /// Avis à montrer à l'utilisateur au démarrage (identité recréée ou temporaire, dossier de
+    /// réception écarté…), décidés AVANT que la WebView existe : l'UI les lit par la commande
+    /// `startup_notices` (un événement émis ici serait parti dans le vide).
+    pub startup_notices: Vec<String>,
 }
 
 /// Identité éphémère : clé aléatoire en mémoire, remplaçable à chaud (rotation).
@@ -2035,6 +2035,7 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
     let send_cancel = Arc::new(AtomicBool::new(false));
     let recv_cancel = Arc::new(AtomicBool::new(false));
     let settings = Settings::default();
+    let mut startup_notices: Vec<String> = Vec::new();
     if let Some(dir) = load_download_dir() {
         *settings.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
@@ -2053,7 +2054,8 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
     let video_rx: VideoRx = Arc::new(StdMutex::new(None));
 
     // Identité PERMANENTE : clé persistante = code ami stable.
-    let IdentiteChargee { cle, avis: identity_notice } = charger_identite(&identity_path(), &legacy_identity_path());
+    let IdentiteChargee { cle, avis } = charger_identite(&identity_path(), &legacy_identity_path());
+    startup_notices.extend(avis);
     let perm = build_endpoint(cle).await?;
     // Le départage du maillage compare TOUJOURS le code permanent (c'est lui que les pairs
     // composent pour le groupe), y compris dans le routeur éphémère.
@@ -2081,7 +2083,7 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
         mesh,
         connecting,
         video_rx,
-        identity_notice,
+        startup_notices,
     })
 }
 
