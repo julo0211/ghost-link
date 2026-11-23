@@ -1122,10 +1122,9 @@ async fn read_img_bytes<R: AsyncReadExt + Unpin>(
     recv.read_exact(&mut l).await?;
     let n = u32::from_be_bytes(l) as usize;
     if n == 0 || n > MAX_IMG_WIRE {
-        anyhow::bail!("image trop grande"); // borne AVANT alloc
+        return Err(RefusImage::TropGrande.into()); // borne AVANT alloc
     }
-    let budget = ImgBudget::acquire(n as u64 * 3, quota_connexion)
-        .ok_or_else(|| anyhow::anyhow!("trop d'images en vol"))?;
+    let budget = ImgBudget::acquire(n as u64 * 3, quota_connexion).ok_or(RefusImage::TropEnVol)?;
     let mut b = vec![0u8; n];
     // Délai OBLIGATOIRE : le budget est retenu pendant toute la lecture. Sans lui, un pair
     // qui annonce 8 Mio puis envoie un octet par seconde assécherait le budget GLOBAL et
@@ -1133,9 +1132,66 @@ async fn read_img_bytes<R: AsyncReadExt + Unpin>(
     // qu'on corrige. 30 s couvrent très largement 8 Mio sur un lien utilisable.
     tokio::time::timeout(std::time::Duration::from_secs(30), recv.read_exact(&mut b))
         .await
-        .map_err(|_| anyhow::anyhow!("image trop lente"))??;
+        .map_err(|_| RefusImage::TropLente)??;
     Ok((b, budget))
 }
+/// Refus VOLONTAIRE d'une image entrante (une limite de ghost link), à distinguer d'une coupure
+/// réseau : seul le premier mérite d'être dit à l'utilisateur. Le texte (`Display`) est celui que
+/// l'UI affiche entre parenthèses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusImage {
+    TropGrande,
+    TropEnVol,
+    TropLente,
+    Mime,
+}
+
+impl std::fmt::Display for RefusImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RefusImage::TropGrande => "image trop grande",
+            RefusImage::TropEnVol => "trop d'images en vol",
+            RefusImage::TropLente => "image trop lente",
+            RefusImage::Mime => "mime refusé",
+        })
+    }
+}
+
+impl std::error::Error for RefusImage {}
+
+/// Le refus volontaire que porte cette erreur, s'il y en a un (une coupure réseau n'en est pas un).
+fn extraire_refus(e: &anyhow::Error) -> Option<RefusImage> {
+    e.downcast_ref::<RefusImage>().copied()
+}
+
+/// Fenêtre minimale entre deux signalements de refus d'image sur une même connexion : un pair qui
+/// enchaîne les images refusées ne doit pas inonder l'interface (même logique que le plafond de
+/// demandes entrantes : un événement par refus serait le déni de service qu'on évite).
+const FENETRE_REFUS_IMAGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Faut-il signaler maintenant ? La fenêtre court depuis le dernier signalement DIT : un
+/// signalement étouffé ne la repousse pas.
+fn doit_signaler(dernier: &mut Option<std::time::Instant>, maintenant: std::time::Instant, fenetre: std::time::Duration) -> bool {
+    match *dernier {
+        Some(t) if maintenant.duration_since(t) < fenetre => false,
+        _ => {
+            *dernier = Some(maintenant);
+            true
+        }
+    }
+}
+
+/// Prévient l'UI qu'une image entrante a été refusée par une limite de ghost link. Événement
+/// LOCAL : rien ne part sur le fil, l'expéditeur n'est pas prévenu (cela demanderait un changement
+/// de protocole). Avant, ce refus était muet — l'image n'arrivait jamais, sans une ligne de Journal.
+fn signaler_refus_image(app: &AppHandle, limiteur: &StdMutex<Option<std::time::Instant>>, from: &str, e: &anyhow::Error) {
+    let Some(refus) = extraire_refus(e) else { return };
+    let dit = doit_signaler(&mut limiteur.lock().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now(), FENETRE_REFUS_IMAGE);
+    if dit {
+        let _ = app.emit("ghost-img-refused", serde_json::json!({ "from": from, "reason": refus.to_string() }));
+    }
+}
+
 pub fn mime_ok(m: &str) -> bool {
     matches!(m, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
 }
@@ -1229,6 +1285,7 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
     let _ = app.emit("ghost-mesh-up", &peer);
     let inbounds: Inbounds = Arc::new(StdMutex::new(HashMap::new()));
     let quota_img: Arc<AtomicU64> = Arc::new(AtomicU64::new(0)); // images en vol de CETTE connexion
+    let refus_img: Arc<StdMutex<Option<std::time::Instant>>> = Arc::new(StdMutex::new(None)); // rythme des signalements de refus
 
     // Flux UNI-directionnels entrants : vidéo native (GKIND_VIDEO). Tâche sœur de la
     // boucle bi ci-dessous, abandonnée quand la connexion tombe (uni_task.abort()).
@@ -1282,6 +1339,7 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
                 let settings = settings.clone();
                 let inbounds = inbounds.clone();
                 let quota_img = quota_img.clone();
+                let refus_img = refus_img.clone();
                 tokio::spawn(async move {
                     let mut kind = [0u8; 1];
                     if recv.read_exact(&mut kind).await.is_err() {
@@ -1344,7 +1402,7 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
                             let name = read_lp16(&mut recv).await?;
                             let mime = read_lp16(&mut recv).await?;
                             if !mime_ok(&mime) {
-                                anyhow::bail!("mime refusé");
+                                anyhow::bail!(RefusImage::Mime);
                             }
                             let (data, budget) = read_img_bytes(&mut recv, &quota_img).await?;
                             Ok((gid, author, name, mime, data, budget))
@@ -1353,10 +1411,14 @@ async fn run_mesh_conn(app: AppHandle, mesh: Mesh, settings: Settings, video_rx:
                         // `_budget` est nommé pour vivre jusqu'à la fin du bloc : c'est
                         // l'emit (base64 + sérialisation) qui coûte le plus de mémoire, le
                         // rendre avant serait compter faux. `_b` le libérerait aussitôt.
-                        if let Ok((gid, author, name, mime, data, _budget)) = parsed {
-                            use base64::Engine;
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-                            let _ = a.emit("ghost-gchat-img", serde_json::json!({ "group": gid, "author": author, "name": name, "mime": mime, "dataB64": b64, "from": from }));
+                        match parsed {
+                            Ok((gid, author, name, mime, data, _budget)) => {
+                                use base64::Engine;
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                                let _ = a.emit("ghost-gchat-img", serde_json::json!({ "group": gid, "author": author, "name": name, "mime": mime, "dataB64": b64, "from": from }));
+                            }
+                            // Refus volontaire : le dire (sinon l'image n'arrive jamais, sans trace).
+                            Err(e) => signaler_refus_image(&a, &refus_img, &from, &e),
                         }
                     } else if kind[0] == GKIND_GFILE {
                         let _ = recv_gfile(&a, &settings, &from, &mut send, &mut recv, &inbounds).await;
@@ -2427,6 +2489,7 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
     let _ = app.emit("ghost-connected", &peer);
     let inbounds: Inbounds = Arc::new(StdMutex::new(HashMap::new()));
     let quota_img: Arc<AtomicU64> = Arc::new(AtomicU64::new(0)); // images en vol de CETTE session
+    let refus_img: Arc<StdMutex<Option<std::time::Instant>>> = Arc::new(StdMutex::new(None)); // rythme des signalements de refus
 
     #[allow(clippy::while_let_loop)]
     loop {
@@ -2435,6 +2498,7 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
                 let a = app.clone();
                 let cancel = recv_cancel.clone();
                 let quota_img = quota_img.clone();
+                let refus_img = refus_img.clone();
                 let settings = settings.clone();
                 let inbounds = inbounds.clone();
                 // Identité AUTHENTIFIÉE du pair (remote_id, garantie par le TLS d'iroh).
@@ -2481,17 +2545,20 @@ async fn run_conn(app: AppHandle, slot: Slot, recv_cancel: Arc<AtomicBool>, sett
                             let name = read_lp16(&mut recv).await?;
                             let mime = read_lp16(&mut recv).await?;
                             if !mime_ok(&mime) {
-                                anyhow::bail!("mime refusé");
+                                anyhow::bail!(RefusImage::Mime);
                             }
                             let (data, budget) = read_img_bytes(&mut recv, &quota_img).await?;
                             Ok((author, name, mime, data, budget))
                         }
                         .await;
                         // Voir la note du chemin de groupe : la garde doit survivre à l'emit.
-                        if let Ok((author, name, mime, data, _budget)) = parsed {
-                            use base64::Engine;
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-                            let _ = a.emit("ghost-chat-img", serde_json::json!({ "author": author, "name": name, "mime": mime, "dataB64": b64 }));
+                        match parsed {
+                            Ok((author, name, mime, data, _budget)) => {
+                                use base64::Engine;
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                                let _ = a.emit("ghost-chat-img", serde_json::json!({ "author": author, "name": name, "mime": mime, "dataB64": b64 }));
+                            }
+                            Err(e) => signaler_refus_image(&a, &refus_img, &from, &e),
                         }
                         return;
                     }
@@ -3910,5 +3977,66 @@ mod tests {
             .collect();
         let obtenues: Vec<_> = fils.into_iter().filter_map(|f| f.join().unwrap()).collect();
         assert_eq!(obtenues.len(), super::MAX_PENDING_INCOMING, "exactement le plafond, ni plus ni moins");
+    }
+
+    // ---- Refus d'image entrante : dit à l'utilisateur, sans le noyer ----
+
+    /// Seul un refus VOLONTAIRE (limite de ghost link) mérite d'être dit à l'utilisateur ; une
+    /// coupure réseau en pleine image, non. Avant : aucun refus n'était dit, nulle part.
+    #[tokio::test]
+    async fn un_refus_d_image_se_distingue_d_une_coupure_reseau() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let quota = || -> Arc<AtomicU64> { Arc::new(AtomicU64::new(0)) };
+
+        // Trop grande : 9 Mio annoncés (maximum 8), puis 0 octet.
+        for annonce in [9u32 * 1024 * 1024, 0] {
+            let (mut w, mut r) = tokio::io::duplex(64);
+            w.write_all(&annonce.to_be_bytes()).await.unwrap();
+            let e = super::read_img_bytes(&mut r, &quota()).await.err().expect("refusée");
+            assert_eq!(super::extraire_refus(&e), Some(super::RefusImage::TropGrande), "annonce de {annonce} o");
+        }
+
+        // Trop d'images en vol : la connexion tient déjà 24 Mio (une image de 8 Mio réservée x3).
+        let q = quota();
+        let huit = (8u32 * 1024 * 1024).to_be_bytes();
+        let (mut w1, mut r1) = tokio::io::duplex(64);
+        w1.write_all(&huit).await.unwrap();
+        let q1 = q.clone();
+        let tenue = tokio::spawn(async move { super::read_img_bytes(&mut r1, &q1).await.map(|(b, _g)| b.len()) });
+        let t = std::time::Instant::now();
+        while q.load(SeqCst) < super::MAX_IMG_PAR_CONNEXION {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "réservation jamais prise");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (mut w2, mut r2) = tokio::io::duplex(64);
+        w2.write_all(&huit).await.unwrap();
+        let e = super::read_img_bytes(&mut r2, &q).await.err().expect("refusée");
+        assert_eq!(super::extraire_refus(&e), Some(super::RefusImage::TropEnVol));
+        drop(w1);
+        let _ = tenue.await;
+
+        // Coupure réseau : 1024 octets annoncés, 10 reçus, puis le flux se ferme. Erreur, mais PAS un refus.
+        let (mut w3, mut r3) = tokio::io::duplex(4096);
+        w3.write_all(&1024u32.to_be_bytes()).await.unwrap();
+        w3.write_all(&[1u8; 10]).await.unwrap();
+        drop(w3);
+        let e = super::read_img_bytes(&mut r3, &quota()).await.err().expect("coupée");
+        assert_eq!(super::extraire_refus(&e), None, "une coupure n'est pas un refus : {e}");
+    }
+
+    /// Un pair qui enchaîne les images refusées ne doit pas inonder l'interface : au plus un
+    /// signalement par fenêtre, et un signalement étouffé ne repousse pas la fenêtre.
+    #[test]
+    fn les_refus_signales_sont_espaces() {
+        use std::time::{Duration, Instant};
+        let (t0, dix) = (Instant::now(), Duration::from_secs(10));
+        let mut dernier = None;
+        assert!(super::doit_signaler(&mut dernier, t0, dix), "le premier est dit");
+        assert!(!super::doit_signaler(&mut dernier, t0 + Duration::from_secs(3), dix));
+        assert!(!super::doit_signaler(&mut dernier, t0 + Duration::from_millis(9_900), dix));
+        assert!(super::doit_signaler(&mut dernier, t0 + dix, dix), "la fenêtre court depuis le dernier signalement DIT");
+        assert!(!super::doit_signaler(&mut dernier, t0 + dix + Duration::from_secs(1), dix));
     }
 }

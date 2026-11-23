@@ -568,6 +568,14 @@ export function initTransfer(): void {
       !!(peer && isDeclaredLabel(peer, p.author)),
     );
   });
+  // Une image entrante a été refusée par une limite de ghost link (trop d'images en même temps, trop
+  // lente, trop grande…). L'expéditeur n'en est pas prévenu (rien ne part sur le fil) : sans ceci,
+  // l'image n'arrivait jamais, sans une ligne nulle part (leçon n° 7). Rust espace les signalements.
+  listen("ghost-img-refused", (e) => {
+    const msg = "🖼️ Une image de " + memberName(e.payload.from) + " n'a pas été affichée (" + e.payload.reason + "). Demande-lui de la renvoyer.";
+    log(msg);
+    notifier(msg);
+  });
 
   // Glisser-déposer natif
   listen("tauri://drag-enter", () => $("#drop").classList.add("over"));

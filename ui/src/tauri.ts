@@ -153,6 +153,9 @@ export interface Events {
 
   "ghost-chat": { text: string; name: string };
   "ghost-chat-img": { author?: string; name?: string; mime: string; dataB64: string };
+  // Image entrante REFUSÉE par une limite de ghost link (événement local : rien ne part sur le fil).
+  // `from` = remote_id authentifié de l'expéditeur ; `reason` = texte court déjà rédigé.
+  "ghost-img-refused": { from: string; reason: string };
   // `from` = remote_id AUTHENTIFIÉ de la connexion ; `code` = code permanent AUTO-DÉCLARÉ
   // par l'émetteur. Les deux diffèrent légitimement quand un pas-encore-ami compose depuis
   // son identité éphémère — `code` n'est donc jamais une preuve, seulement une déclaration.
