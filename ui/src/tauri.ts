@@ -52,6 +52,7 @@ export interface Commands {
   get_download_dir: { args: void; ret: string };
   set_only_friends: { args: { on: boolean }; ret: void };
   get_only_friends: { args: void; ret: boolean };
+  identity_notice: { args: void; ret: string | null };
   respond_incoming: { args: { id: number; accept: boolean }; ret: void };
 
   check_update: { args: void; ret: string | null };

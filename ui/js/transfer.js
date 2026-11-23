@@ -6,7 +6,7 @@ import { paintConvoUnread } from "./session.js";
 /** Notice PERSISTANTE dans la zone des bannières (fermée par OK). Pour tout échec qui doit être
  *  vu : le Journal est dans les Réglages, fermés par défaut, donc un message qui n'y va que
  *  passe pour « rien ne se passe » (leçon n° 7 de CLAUDE.md, retrouvée sur l'envoi de 200 Go). */
-function notifier(texte) {
+export function notifier(texte) {
     $("#noticeText").textContent = texte;
     $("#noticeBanner").classList.remove("hidden");
 }

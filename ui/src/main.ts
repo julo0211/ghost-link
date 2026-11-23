@@ -7,7 +7,7 @@ import { S, loadGroups, friendsOnly, pushFriendsToBackend, pushFriendsAuDemarrag
 import { showTab, initSession, paintConvoUnread } from "./session.js";
 import { initCall } from "./call.js";
 import { initFriends, renderFriends, loadFingerprints, showFp, refreshPresence } from "./friends.js";
-import { initTransfer } from "./transfer.js";
+import { initTransfer, notifier } from "./transfer.js";
 import { initGroups, renderGroups, renderGroupFriends, clearUnreadIfWatching } from "./groups.js";
 
 // ===== Identité (code permanent / éphémère) =====
@@ -295,6 +295,17 @@ invoke("get_download_dir")
     $<HTMLInputElement>("#setDir").value = d;
   })
   .catch(() => {});
+// Avis sur l'identité (recréée, temporaire, non enregistrée) : décidé par Rust au démarrage, AVANT
+// que la WebView existe — on le LIT ici (un événement serait parti dans le vide). Il doit se VOIR :
+// sans lui, on ne saurait pas que ce n'est plus l'identité attendue (le Journal est dans les
+// Réglages, fermés par défaut — leçon n° 7).
+invoke("identity_notice")
+  .then((avis) => {
+    if (!avis) return;
+    log("⚠️ " + avis);
+    notifier("⚠️ " + avis);
+  })
+  .catch((e) => log("Avis d'identité illisible : " + e));
 (function () {
   // Rust (access.json) est la source de vérité PERSISTÉE : on ne l'écrase que si le stockage
   // local contient réellement un choix. Clé absente (première exécution, ou stockage WebView

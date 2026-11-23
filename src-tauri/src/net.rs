@@ -353,6 +353,10 @@ pub struct Net {
     pub mesh: Mesh,
     pub connecting: Connecting,
     pub video_rx: VideoRx,
+    /// Avis sur l'identité permanente à montrer au démarrage (recréée, temporaire, non
+    /// enregistrée), décidé AVANT que la WebView existe : l'UI le lit par la commande
+    /// `identity_notice` (un événement émis ici serait parti dans le vide).
+    pub identity_notice: Option<String>,
 }
 
 /// Identité éphémère : clé aléatoire en mémoire, remplaçable à chaud (rotation).
@@ -378,77 +382,231 @@ fn free_space(dir: &Path) -> Option<u64> {
     fs2::available_space(dir).ok()
 }
 
+/// Identité permanente chargée, avec l'éventuel avis à montrer à l'utilisateur.
+pub struct IdentiteChargee {
+    pub cle: SecretKey,
+    /// `Some` dès que l'identité n'est PAS celle que l'utilisateur avait, ou n'a pas pu être
+    /// enregistrée : l'UI doit le dire (jamais de changement d'identité silencieux).
+    pub avis: Option<String>,
+}
+
+/// Lectures du fichier d'identité avant de le déclarer inaccessible : un antivirus ou un logiciel
+/// de sauvegarde le verrouille parfois quelques centaines de millisecondes. Ne coûte du temps
+/// qu'au démarrage ET seulement quand la lecture échoue (5 × 200 ms au pire).
+const ESSAIS_LECTURE_IDENTITE: u32 = 5;
+const PAUSE_LECTURE_IDENTITE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Ce que contient (ou non) le fichier d'identité.
+enum LectureIdentite {
+    /// Premier lancement : le fichier n'existe pas.
+    Absente,
+    /// Clé déchiffrée (format courant, protégé par DPAPI).
+    Chiffree(SecretKey),
+    /// Ancien format : 32 octets EN CLAIR, à rechiffrer.
+    Claire(SecretKey),
+    /// Lu, mais ni un blob DPAPI que ce compte sait déchiffrer, ni 32 octets : abîmé, ou lié à
+    /// un autre compte Windows (réinstallation sans la sauvegarde de l'identité).
+    Indechiffrable,
+    /// Impossible à lire (droits, verrou persistant, disque…).
+    Inaccessible(std::io::Error),
+}
+
+fn lire_identite(path: &Path) -> LectureIdentite {
+    let mut dernier = None;
+    for essai in 0..ESSAIS_LECTURE_IDENTITE {
+        if essai > 0 {
+            std::thread::sleep(PAUSE_LECTURE_IDENTITE);
+        }
+        match std::fs::read(path) {
+            Ok(mut bytes) => {
+                // Priorité au format chiffré (DPAPI) ; sinon ancien format clair (32 octets).
+                let res = if let Some(mut arr) = decrypt_key(&bytes) {
+                    let sk = SecretKey::from_bytes(&arr);
+                    // Effacer la copie déchiffrée : `SecretKey` garde la sienne pour la vie du
+                    // processus (rien à y faire ici), mais ce tampon-ci, lui, part au recyclage
+                    // du tas et peut finir dans le fichier d'échange, l'hibernation ou un
+                    // vidage mémoire. Gain modeste et honnête : sous Windows un processus du
+                    // même utilisateur peut déjà lire notre mémoire — ce n'est pas ce modèle
+                    // d'attaquant que l'on vise, mais les traces qui SURVIVENT au processus.
+                    arr.zeroize();
+                    LectureIdentite::Chiffree(sk)
+                } else if bytes.len() == 32 {
+                    // Chemin de MIGRATION : ici `bytes` contient la clé EN CLAIR.
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    let sk = SecretKey::from_bytes(&arr);
+                    arr.zeroize();
+                    LectureIdentite::Claire(sk)
+                } else {
+                    LectureIdentite::Indechiffrable
+                };
+                bytes.zeroize();
+                return res;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LectureIdentite::Absente,
+            Err(e) => dernier = Some(e),
+        }
+    }
+    LectureIdentite::Inaccessible(dernier.expect("au moins un essai de lecture"))
+}
+
+/// Migration : si une clé existe à l'ancien emplacement (Roaming) mais pas dans Local, la déplacer.
+fn migrer_ancien_emplacement(path: &Path, legacy: &Path) {
+    if path.exists() || legacy == path || !legacy.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(legacy, path).is_err() {
+        if let Ok(mut b) = std::fs::read(legacy) {
+            if ecrire_atomiquement(path, &b).is_ok() {
+                let _ = std::fs::remove_file(legacy);
+            }
+            b.zeroize();
+        }
+    }
+}
+
+/// Met de côté, sans JAMAIS écraser quoi que ce soit, un fichier d'identité que l'on ne sait pas
+/// lire : copie octet pour octet vers `<nom>.illisible-<horodatage>` (suffixe `-n` si un incident
+/// de la même seconde l'a déjà pris), puis retrait de l'original. L'original n'est retiré
+/// qu'une fois la copie sur le disque : en cas d'échec, il reste en place.
+fn mettre_de_cote(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let nom = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "identity.key".into());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for n in 0u32..1000 {
+        let suffixe = if n == 0 { String::new() } else { format!("-{n}") };
+        let cible = path.with_file_name(format!("{nom}.illisible-{secs}{suffixe}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cible) {
+            Ok(mut out) => {
+                let copie = (|| -> std::io::Result<()> {
+                    let mut src = std::fs::File::open(path)?;
+                    std::io::copy(&mut src, &mut out)?;
+                    out.flush()?;
+                    out.sync_all()
+                })();
+                if let Err(e) = copie {
+                    drop(out);
+                    let _ = std::fs::remove_file(&cible); // copie partielle : pas question qu'elle passe pour l'original
+                    return Err(e);
+                }
+                std::fs::remove_file(path)?;
+                return Ok(cible);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "trop de copies d'identité déjà mises de côté"))
+}
+
+/// Génère une identité, l'enregistre, et complète l'avis si l'enregistrement échoue.
+fn nouvelle_identite(path: &Path, avis: Option<String>) -> IdentiteChargee {
+    let cle = SecretKey::generate();
+    let avis = match save_secret(path, &cle) {
+        Ok(()) => avis,
+        Err(e) => {
+            let non_enregistree = format!(
+                "Ta nouvelle identité n'a pas pu être enregistrée ({e}) : elle sera DIFFÉRENTE au prochain lancement. Vérifie les droits d'écriture sur {}.",
+                path.parent().unwrap_or(path).display()
+            );
+            Some(match avis {
+                Some(a) => format!("{a} {non_enregistree}"),
+                None => non_enregistree,
+            })
+        }
+    };
+    IdentiteChargee { cle, avis }
+}
+
+/// Identité TEMPORAIRE, jamais écrite : le fichier existant n'est ni remplacé ni déplacé.
+fn identite_temporaire(avis: String) -> IdentiteChargee {
+    IdentiteChargee { cle: SecretKey::generate(), avis: Some(avis) }
+}
+
 /// Charge la clé secrète persistante, ou en crée une (et la sauvegarde) au premier lancement.
 /// C'est elle qui fixe l'identité du nœud — donc le « code ami » — de façon stable dans le temps.
-fn load_or_create_secret() -> SecretKey {
-    let path = identity_path();
-    // Migration : si une cle existe a l'ancien emplacement (Roaming) mais pas dans Local, la deplacer.
-    if !path.exists() {
-        let legacy = legacy_identity_path();
-        if legacy != path && legacy.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::rename(&legacy, &path).is_err() {
-                if let Ok(b) = std::fs::read(&legacy) {
-                    if std::fs::write(&path, &b).is_ok() {
-                        let _ = std::fs::remove_file(&legacy);
-                    }
-                }
-            }
+///
+/// RÈGLE : on ne REMPLACE jamais un fichier d'identité existant. Avant v0.38.4, tout fichier que
+/// l'on ne parvenait pas à relire (DPAPI lié à un autre compte après une réinstallation, fichier
+/// tronqué, lecture refusée un instant) donnait une NOUVELLE clé écrite par-dessus, sans un mot :
+/// code permanent perdu, amis à re-inviter, ancienne clé irrécupérable. Désormais : introuvable =
+/// premier lancement ; illisible = mis de côté puis nouvelle identité ET avis ; inaccessible =
+/// identité temporaire ET avis, disque intact.
+fn charger_identite(path: &Path, legacy: &Path) -> IdentiteChargee {
+    migrer_ancien_emplacement(path, legacy);
+    match lire_identite(path) {
+        LectureIdentite::Chiffree(cle) => IdentiteChargee { cle, avis: None },
+        LectureIdentite::Claire(cle) => {
+            // Rechiffre. Si l'écriture échoue, le fichier clair reste en place et sera relu tel quel.
+            let _ = save_secret(path, &cle);
+            IdentiteChargee { cle, avis: None }
         }
+        LectureIdentite::Absente => nouvelle_identite(path, None),
+        LectureIdentite::Indechiffrable => match mettre_de_cote(path) {
+            Ok(copie) => nouvelle_identite(
+                path,
+                Some(format!(
+                    "Ton fichier d'identité n'a pas pu être déchiffré (lié à un autre compte Windows, ou abîmé). Une NOUVELLE identité a été créée : ton code permanent a changé et tes amis devront t'ajouter à nouveau. L'ancien fichier est conservé, intact : {}",
+                    copie.display()
+                )),
+            ),
+            Err(e) => identite_temporaire(format!(
+                "Ton fichier d'identité est illisible et n'a pas pu être mis de côté ({e}). Cette session utilise une identité TEMPORAIRE : rien n'a été modifié sur le disque. Ferme ghost link, répare l'accès à {} puis relance-le.",
+                path.display()
+            )),
+        },
+        LectureIdentite::Inaccessible(e) => identite_temporaire(format!(
+            "Impossible de lire ton fichier d'identité ({e}). Cette session utilise une identité TEMPORAIRE : rien n'a été modifié sur le disque. Ferme ghost link, répare l'accès à {} puis relance-le.",
+            path.display()
+        )),
     }
-    if let Ok(mut bytes) = std::fs::read(&path) {
-        // Priorité au format chiffré (DPAPI) ; sinon ancien format clair (32 octets) → migration.
-        if let Some(mut arr) = decrypt_key(&bytes) {
-            let sk = SecretKey::from_bytes(&arr);
-            // Effacer la copie déchiffrée : `SecretKey` garde la sienne pour la vie du
-            // processus (rien à y faire ici), mais ce tampon-ci, lui, part au recyclage
-            // du tas et peut finir dans le fichier d'échange, l'hibernation ou un
-            // vidage mémoire. Gain modeste et honnête : sous Windows un processus du
-            // même utilisateur peut déjà lire notre mémoire — ce n'est pas ce modèle
-            // d'attaquant que l'on vise, mais les traces qui SURVIVENT au processus.
-            arr.zeroize();
-            bytes.zeroize();
-            return sk;
-        }
-        if bytes.len() == 32 {
-            // Chemin de MIGRATION : ici `bytes` contient la clé EN CLAIR.
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            let sk = SecretKey::from_bytes(&arr);
-            arr.zeroize();
-            bytes.zeroize();
-            save_secret(&path, &sk); // ré-écrit la clé chiffrée
-            return sk;
-        }
-        bytes.zeroize();
-    }
-    let sk = SecretKey::generate();
-    save_secret(&path, &sk);
-    sk
 }
 
 /// Écrit la clé d'identité, chiffrée au repos. Sous Windows via DPAPI : déchiffrable
 /// uniquement par la même session Windows (illisible via une copie du fichier ou un autre compte).
-fn save_secret(path: &Path, sk: &SecretKey) {
+fn save_secret(path: &Path, sk: &SecretKey) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let mut clair = sk.to_bytes();
     let mut data = encrypt_key(&clair);
     clair.zeroize();
     // Si DPAPI a échoué, `data` EST la clé en clair (repli assumé plus bas) : dans ce cas
     // l'effacer après écriture évite au moins d'en laisser une copie sur le tas.
-    let ecrit = std::fs::write(path, &data).is_ok();
+    let res = ecrire_atomiquement(path, &data);
     data.zeroize();
-    if ecrit {
+    res
+}
+
+/// Écrit `data` dans un fichier voisin puis le fait passer sur `path` d'un seul `rename` : une
+/// coupure de courant ou un plantage en plein milieu laisse l'ANCIEN fichier intact au lieu d'un
+/// fichier tronqué — et un fichier d'identité tronqué, c'est une identité perdue.
+fn ecrire_atomiquement(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let nom = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!("{nom}.tmp"));
+    let fin = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, path)
+    })();
+    if fin.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    fin
 }
 
 #[cfg(windows)]
@@ -1877,7 +2035,8 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
     let video_rx: VideoRx = Arc::new(StdMutex::new(None));
 
     // Identité PERMANENTE : clé persistante = code ami stable.
-    let perm = build_endpoint(load_or_create_secret()).await?;
+    let IdentiteChargee { cle, avis: identity_notice } = charger_identite(&identity_path(), &legacy_identity_path());
+    let perm = build_endpoint(cle).await?;
     // Le départage du maillage compare TOUJOURS le code permanent (c'est lui que les pairs
     // composent pour le groupe), y compris dans le routeur éphémère.
     let me = perm.id().to_string();
@@ -1904,6 +2063,7 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
         mesh,
         connecting,
         video_rx,
+        identity_notice,
     })
 }
 
@@ -3421,5 +3581,145 @@ mod tests {
         assert_eq!(super::sanitize("Rapport été 2026.pdf"), "Rapport été 2026.pdf");
         assert_eq!(super::sanitize("photo 🎉.png"), "photo 🎉.png");
         assert_eq!(super::sanitize("報告書.docx"), "報告書.docx");
+    }
+
+    // ---- Identité : jamais de perte ni de changement silencieux ----
+    // Fichiers et DPAPI réels (un dossier temporaire par test) : ce qui compte, c'est CE QU'IL
+    // RESTE SUR LE DISQUE après un chargement raté.
+
+    fn dossier_identite(nom: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("gl-identite-{nom}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Noms (triés) des entrées de `d` qui commencent par `prefixe`.
+    fn entrees_commencant_par(d: &std::path::Path, prefixe: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(prefixe))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn identite_la_premiere_cle_est_creee_puis_retrouvee_sans_avis() {
+        let d = dossier_identite("premiere");
+        let chemin = d.join("identity.key");
+        let absent = d.join("ancien-emplacement-absent");
+        let a = super::charger_identite(&chemin, &absent);
+        assert!(a.avis.is_none(), "un premier lancement n'a rien à signaler : {:?}", a.avis);
+        let b = super::charger_identite(&chemin, &absent);
+        assert_eq!(a.cle.to_bytes(), b.cle.to_bytes(), "même identité au lancement suivant");
+        assert!(b.avis.is_none());
+        // Rien d'autre que le fichier d'identité : ni temporaire oublié, ni copie.
+        assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn identite_une_cle_claire_est_migree_sans_changer_d_identite() {
+        let d = dossier_identite("migration");
+        let chemin = d.join("identity.key");
+        std::fs::write(&chemin, [7u8; 32]).unwrap();
+        let i = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(i.cle.to_bytes(), [7u8; 32], "la clé en clair doit rester LA clé de l'utilisateur");
+        assert!(i.avis.is_none());
+        if cfg!(windows) {
+            assert_ne!(std::fs::read(&chemin).unwrap(), vec![7u8; 32], "désormais chiffrée au repos");
+        }
+        let encore = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(encore.cle.to_bytes(), [7u8; 32]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// RÉGRESSION : un fichier d'identité que l'on ne sait pas lire (DPAPI lié à un autre compte
+    /// Windows après une réinstallation, fichier tronqué) était REMPLACÉ en silence par une
+    /// nouvelle clé : code permanent perdu, amis à re-inviter, et plus aucun moyen de récupérer
+    /// l'ancien même en retrouvant le bon compte. Il doit être MIS DE CÔTÉ, octet pour octet,
+    /// et l'avis doit dire où.
+    #[test]
+    fn identite_illisible_est_mise_de_cote_jamais_ecrasee() {
+        let d = dossier_identite("illisible");
+        let chemin = d.join("identity.key");
+        let abime = vec![0xA5u8; 64]; // ni un blob DPAPI, ni 32 octets en clair
+        std::fs::write(&chemin, &abime).unwrap();
+
+        let i = super::charger_identite(&chemin, &d.join("absent"));
+
+        let gardes = entrees_commencant_par(&d, "identity.key.illisible-");
+        assert_eq!(gardes.len(), 1, "l'ancien fichier doit être conservé : {gardes:?}");
+        assert_eq!(std::fs::read(d.join(&gardes[0])).unwrap(), abime, "conservé octet pour octet");
+        let avis = i.avis.expect("changer d'identité doit se voir");
+        assert!(avis.contains(&gardes[0]), "l'avis doit dire où est l'ancien fichier : {avis}");
+
+        // La nouvelle identité est enregistrée : au lancement suivant, rien à signaler.
+        let suivante = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(i.cle.to_bytes(), suivante.cle.to_bytes());
+        assert!(suivante.avis.is_none());
+        assert_eq!(entrees_commencant_par(&d, "identity.key.illisible-").len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Deux incidents dans la même seconde ne doivent pas se marcher dessus : la copie mise de
+    /// côté la première fois est tout ce qui reste de la première identité.
+    #[test]
+    fn identite_deux_incidents_conservent_chacun_leur_fichier() {
+        let d = dossier_identite("deux-incidents");
+        let chemin = d.join("identity.key");
+        std::fs::write(&chemin, vec![0xA5u8; 64]).unwrap();
+        let _ = super::charger_identite(&chemin, &d.join("absent"));
+        std::fs::write(&chemin, vec![0x5Au8; 40]).unwrap(); // second dégât
+        let _ = super::charger_identite(&chemin, &d.join("absent"));
+        let gardes = entrees_commencant_par(&d, "identity.key.illisible-");
+        assert_eq!(gardes.len(), 2, "{gardes:?}");
+        let mut contenus: Vec<Vec<u8>> = gardes.iter().map(|n| std::fs::read(d.join(n)).unwrap()).collect();
+        contenus.sort();
+        assert_eq!(contenus, vec![vec![0x5Au8; 40], vec![0xA5u8; 64]]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Un fichier d'identité impossible à LIRE (droits, disque) n'est ni remplacé ni mis de
+    /// côté : session sur une identité TEMPORAIRE, avis, disque intact.
+    #[test]
+    fn identite_inaccessible_donne_une_identite_temporaire_sans_rien_toucher() {
+        let d = dossier_identite("inaccessible");
+        let chemin = d.join("identity.key");
+        std::fs::create_dir(&chemin).unwrap(); // « fichier » que read() refuse d'ouvrir
+
+        let i = super::charger_identite(&chemin, &d.join("absent"));
+
+        assert!(i.avis.is_some(), "une identité temporaire doit se voir");
+        assert!(chemin.is_dir(), "l'élément en place ne doit pas être touché");
+        assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()], "rien n'est créé à côté");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Un verrou PASSAGER (antivirus, logiciel de sauvegarde) ne doit pas changer l'identité :
+    /// on réessaie au lieu de conclure « illisible ».
+    #[cfg(windows)]
+    #[test]
+    fn identite_un_verrou_passager_ne_change_pas_l_identite() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dossier_identite("verrou");
+        let chemin = d.join("identity.key");
+        let absent = d.join("absent");
+        let origine = super::charger_identite(&chemin, &absent); // crée le fichier
+        // Un autre processus l'ouvre en exclusivité 300 ms, puis le relâche.
+        let verrou = std::fs::OpenOptions::new().read(true).share_mode(0).open(&chemin).unwrap();
+        let liberation = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(verrou);
+        });
+        let relue = super::charger_identite(&chemin, &absent);
+        liberation.join().unwrap();
+        assert_eq!(relue.cle.to_bytes(), origine.cle.to_bytes(), "même identité après le verrou");
+        assert!(relue.avis.is_none());
+        assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
