@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Capacité par défaut de ghost link (fenêtre principale).",
   "windows": ["main"],
-  "permissions": ["core:default", "updater:default"]
+  "permissions": ["core:default"]
 }

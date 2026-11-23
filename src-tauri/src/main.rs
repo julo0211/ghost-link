@@ -21,7 +21,7 @@ struct PendingUpdate(std::sync::Mutex<Option<Update>>);
 /// Chemins que l'utilisateur a PHYSIQUEMENT déposés sur la fenêtre.
 ///
 /// Sert d'autorisation de lecture pour l'affichage inline d'une image glissée. La WebView
-/// n'a aucun accès disque (capabilities réduites à `core:default` + `updater:default`) et
+/// n'a aucun accès disque (capabilities réduites à `core:default`, aucun plugin) et
 /// `read_image_bytes` ne lit sinon que les fichiers REÇUS pendant la session : sans ce
 /// registre, afficher une image glissée exigerait de rouvrir une lecture arbitraire.
 ///
@@ -1063,5 +1063,33 @@ mod tests {
         assert!(signed_file_name("").is_none());
         // Base64 valide mais sans « trusted comment » : pas de nom → pas de blocage.
         assert!(signed_file_name("aGVsbG8gd29ybGQ=").is_none());
+    }
+
+    // ---- Surface IPC de la WebView ----
+
+    /// GARDE DE CONTRAT : la WebView ne doit détenir que les permissions du NOYAU (`core:`),
+    /// jamais celles d'un plugin. Le plugin de mise à jour est piloté par les commandes Rust
+    /// (`check_update`, `install_update`, via `UpdaterExt`) ; lui accorder `updater:default` laissait
+    /// n'importe quel script de la vue appeler directement `plugin:updater|…`. Un `cargo tauri add
+    /// <plugin>` ajoute ce genre de ligne tout seul : ce test fait remarquer l'élargissement.
+    #[test]
+    fn la_webview_n_a_que_des_permissions_du_noyau() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).expect("capacité lisible");
+        let ids: Vec<String> = v["permissions"]
+            .as_array()
+            .expect("liste de permissions")
+            .iter()
+            .map(|p| {
+                // Une permission peut aussi s'écrire en objet { "identifier": "...", ... }.
+                p.as_str()
+                    .or_else(|| p["identifier"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("illisible : {p}"))
+            })
+            .collect();
+        assert!(!ids.is_empty(), "la vue doit au moins avoir core:default");
+        let hors_noyau: Vec<&String> = ids.iter().filter(|i| !i.starts_with("core:")).collect();
+        assert!(hors_noyau.is_empty(), "permissions de plugin accordées à la WebView : {hors_noyau:?}");
     }
 }
