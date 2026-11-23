@@ -4,17 +4,36 @@ Document destiné au mainteneur du projet (pas aux utilisateurs).
 
 ## Prérequis
 
-- [Rust](https://rustup.rs) (stable)
+- **Visual Studio Build Tools 2022** avec la charge « Développement Desktop en C++ » (MSVC + SDK
+  Windows) : sans le linker MSVC, aucun `cargo build` ne passe. Par exemple
+  `winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`.
+- [Rust](https://rustup.rs) (stable, cible `x86_64-pc-windows-msvc`)
 - CLI Tauri 2 : `cargo install tauri-cli --version "^2"`
-- [Node.js](https://nodejs.org) (pour générer le manifeste de mise à jour)
-- [GitHub CLI `gh`](https://cli.github.com) (pour pousser/publier facilement)
+- [Node.js](https://nodejs.org) LTS (compilation du TypeScript, tests de l'interface, manifeste de mise à jour)
+- [GitHub CLI `gh`](https://cli.github.com), **authentifié** : `gh auth login` (scope `repo`, protocole
+  ssh). Seulement installé, il laisse `scripts/release.ps1` échouer à sa TOUTE dernière étape, après un
+  build signé complet.
+- WebView2 : déjà fourni par Windows 11.
 
 ## Développer
 
 ```sh
 cd ghost-link-rust
+npm run build     # ui/src → ui/js : Tauri ne le fait PAS, sans lui l'appli sert l'ancien JavaScript
 cargo tauri dev
 ```
+
+Avant de committer, les trois, dans cet ordre :
+
+```sh
+npm test                                    # tsc, puis les tests de l'interface (tests-ui/, node --test)
+cd src-tauri
+cargo build                                 # les DEUX : cargo test seul ne suffit pas
+cargo test
+```
+
+`cargo test` peut afficher « passed » depuis un binaire de test en cache alors que le link est cassé
+sur la machine : seul `cargo build` le révèle.
 
 ## Build signé (release)
 
@@ -106,11 +125,26 @@ de release, pas des fichiers commités.)
 Initialise le dépôt si besoin et pousse sur `git@github.com:julo0211/ghost-link.git` (via SSH).
 Identité de commit neutre par défaut (pseudo + email `noreply`).
 
+## Dépannage
+
+- **`LNK1181: cannot open input file 'kernel32.lib'`** (ou `advapi32.lib`, `ntdll.lib`, même pour un
+  programme minimal) : rien à voir avec le code.
+  1. Une fenêtre « Visual Studio Installer » est-elle ouverte ? Elle touche au SDK Windows partagé :
+     attendre sa fin, puis relancer.
+  2. Sinon, vérifier le fichier précis : `Test-Path "C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64\kernel32.lib"`.
+     `False` = SDK abîmé (vu le 22/09/2026, `kernel32.lib` seul manquait) ; rustc écarte alors tout le SDK et
+     le linker échoue sur la PREMIÈRE lib de sa liste, d'où un nom trompeur. Réparation (session
+     administrateur) : `winsdksetup.exe /repair /quiet /norestart`, dont le chemin se lit dans
+     `BundleCachePath` des clés Uninstall du Windows SDK (sur la machine de dev :
+     `C:\ProgramData\Package Cache\{204d0387-6d9a-48cf-bb7d-93d49ec0141c}\winsdksetup.exe`).
+     `winget repair` ne sait pas le faire.
+
 ## Structure
 
 ```
 ghost-link-rust/
 ├─ ui/index.html                ← interface (onglets Transfert / Amis / Identité, réglages)
+├─ tests-ui/                    ← tests de l'interface (npm test)
 ├─ docs/
 │  ├─ maintenance.md            ← ce fichier
 │  └─ plan-chat-vocal.md        ← plan du futur chat vocal
