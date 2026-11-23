@@ -35,6 +35,7 @@ import {
 import { showTab } from "./session.js";
 // Pas de cycle : friends.ts n'importe que tauri/dom/state/session, jamais groups.ts.
 import { startAliasEdit } from "./friends.js";
+import { makeIncomingPrivacyGate } from "./privacy-gate.js";
 
 // ----- Invitations en attente (BUG-1 : fiables, ré-envoyées à la reconnexion) -----
 function loadPInv(): PInvItem[] {
@@ -1302,6 +1303,14 @@ function videoPrivacyOk(): boolean {
   if (ok) localStorage.setItem("ghostlink_video_ok", "1");
   return ok;
 }
+// Même consentement, mais déclenché par un signal ENTRANT d'un pair : une invite par fenêtre, jamais
+// une par signal (confirm() est modal — voir privacy-gate.ts). Les gestes de l'utilisateur (caméra,
+// partage d'écran) gardent videoPrivacyOk : un refus ne doit jamais l'empêcher de réessayer.
+const videoPrivacyOkEntrant = makeIncomingPrivacyGate({
+  accepted: () => localStorage.getItem("ghostlink_video_ok") === "1",
+  prompt: videoPrivacyOk,
+  now: () => Date.now(),
+});
 // Comme Discord : on ne partage cam/écran QUE pendant l'appel de groupe
 // (sinon le maillage des autres n'est pas prêt et personne ne voit le flux).
 function inThisCall(): boolean {
@@ -2540,7 +2549,7 @@ export function initGroups(): void {
     // pc entrant. Coût nul pour qui a déjà accepté : videoPrivacyOk lit ghostlink_video_ok
     // et ne redemande pas. Refus = aucun pc, aucune answer — l'émetteur expire côté ICE,
     // exactement comme face à un pair hors appel aujourd'hui.
-    if (!S.pcs[peer] && !videoPrivacyOk()) return;
+    if (!S.pcs[peer] && !videoPrivacyOkEntrant()) return;
     const st = getPc(peer);
     const pc = st.pc;
     try {

@@ -1,11 +1,13 @@
 {
   "name": "ghost-link-ui",
   "private": true,
+  "type": "module",
   "version": "0.38.3",
   "description": "Frontend TypeScript de ghost link (compilé vers ui/js).",
   "scripts": {
     "build": "tsc",
-    "watch": "tsc --watch"
+    "watch": "tsc --watch",
+    "test": "tsc && node --test tests-ui/"
   },
   "devDependencies": {
     "typescript": "^5.6.0"
