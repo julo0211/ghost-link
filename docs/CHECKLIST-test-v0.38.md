@@ -1,4 +1,4 @@
-# Checklist de test ghost link v0.38.0 (avec des amis)
+# Checklist de test ghost link v0.38.x (avec des amis)
 
 > Lot issu de l'audit du 2026-09-22 (`../../AUDIT-2026-09-22.md`). Tout est **compilé + testé
 > unitairement** (67 tests) et quatre constats ont été reproduits puis corrigés sur banc
@@ -8,6 +8,9 @@
 > **Prérequis :** deux (idéalement trois) PC différents — deux instances sur le même PC partagent
 > la même identité (`identity.key`). Tout le monde sur la même build 0.38.0 : Réglages →
 > « ghost link 0.38.0 · UI 0.38.0 ».
+>
+> **Plan :** §1–§7 = lot v0.38.0 · §8 = correctifs de l'audit 2026-11 (v0.38.3) · §9 = lot v0.38.4.
+> Chaque section se teste avec la build qui la contient (Réglages → numéro de version).
 
 ## 1. Appel de groupe — le plus important (3 personnes : A, B, C)
 - [ ] A et B démarrent un appel de groupe. **C lance l'appli APRÈS**, puis rejoint l'appel →
@@ -81,7 +84,7 @@
       AVANT la compilation signée.
 - [ ] Depuis une 0.37.3 installée, la mise à jour vers 0.38.0 est proposée et s'installe.
 
-## 6. Correctifs de l'audit 2026-11 (v0.38.3) — à vérifier à deux instances
+## 8. Correctifs de l'audit 2026-11 (v0.38.3) — à vérifier à deux instances
 Chacun a un test unitaire quand c'était possible ; ces cas, eux, n'en ont pas.
 - [ ] **Annuler une réception** : B envoie un gros fichier à A, A accepte puis clique « Annuler ». Le fichier
       doit s'arrêter et disparaître (avant : un pair pouvait défaire l'annulation avec des flux parasites).
@@ -97,3 +100,32 @@ Chacun a un test unitaire quand c'était possible ; ces cas, eux, n'en ont pas.
       (heic/tif) ; pour le .docx, la photo reçue n'a plus de GPS (tester avec un outil EXIF).
 - [ ] **Mises à jour** : rien à tester à la main (test unitaire) ; vérifier seulement qu'une vraie mise à jour
       est toujours proposée et installée depuis 0.38.2.
+
+## 9. Lot v0.38.4 (aucun changement du protocole : un pair 0.38.x reste compatible)
+Tout le monde en 0.38.4 (Réglages → « ghost link 0.38.4 · UI 0.38.4 »). Les quatre premiers cas ne
+demandent qu'une instance.
+- [ ] **Identité abîmée** — ⚠️ sur un PC ou un compte de TEST, jamais sur l'identité qu'on veut garder.
+      Ferme l'appli, copie `%LOCALAPPDATA%\ghost-link\identity.key` ailleurs, ajoute quelques octets au
+      fichier, relance → bannière « Ton fichier d'identité n'a pas pu être déchiffré… », un NOUVEAU code
+      permanent, et `identity.key.illisible-<nombre>` à côté (l'ancien fichier, octet pour octet).
+      Relance encore : plus d'avis, même code. Remets ta copie pour retrouver l'ancienne identité.
+      (Avant : l'ancien fichier était écrasé en silence, sans retour possible.)
+- [ ] **Dossier de réception sur clé USB** — choisis un dossier sur une clé USB, ferme l'appli, débranche
+      la clé, relance → le dossier est CONSERVÉ (Réglages), la bannière d'offre l'affiche, et accepter un
+      fichier donne « accepté mais impossible à enregistrer ». Rebranche la clé : ça refonctionne.
+- [ ] **Dossier de réception interdit au démarrage** — ferme l'appli, écris `C:\Windows` dans
+      `%APPDATA%\ghost-link\download_dir.txt`, relance → bannière « Ton dossier de réception … est
+      refusé », retour à Téléchargements, fichier vidé.
+- [ ] **Formes UNC** — Réglages → dossier de réception = `\\localhost\C$\Users\<toi>\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`
+      → refusé, comme le dossier Démarrage saisi directement. Un dossier réseau ordinaire
+      (`\\nas\partage`) reste accepté.
+- [ ] **Images en rafale** (2 personnes) — A envoie à B trois photos de 4-5 Mo d'affilée, en 1-à-1 puis
+      dans un groupe. B les reçoit toutes, OU voit « Une image de A n'a pas été affichée (trop d'images
+      en vol)… » : jamais une perte sans trace. (Quota par connexion : 24 Mio, soit environ 8 Mo d'images
+      en même temps ; l'expéditeur n'est pas prévenu — rien ne part sur le fil.)
+- [ ] **Invite de confidentialité vidéo** (2 personnes, appel de groupe) — chez B, efface la clé
+      `ghostlink_video_ok` (ou installation neuve). A allume puis coupe sa caméra plusieurs fois en une
+      minute → B ne voit qu'UNE boîte de confidentialité. Si B refuse : aucune autre boîte pendant
+      60 s ; cliquer SA propre caméra la fait réapparaître. (Avant : une boîte par signal.)
+- [ ] **Mise à jour** — depuis une 0.38.2 ou 0.38.3 installée, la mise à jour vers 0.38.4 est proposée
+      et s'installe : la vue n'a plus la permission `updater:default`, tout passe par les commandes Rust.
