@@ -209,6 +209,39 @@ pub struct Incoming {
     counter: Arc<AtomicU64>,
 }
 
+/// Place retenue par UNE demande de connexion entrante en attente de réponse. Elle est rendue à
+/// la destruction de la garde, QUEL QUE SOIT le chemin de sortie : réponse, délai, ou abandon du
+/// futur. Ce dernier cas est celui qu'un `remove` placé après l'attente manquait : iroh abandonne
+/// les tâches d'un routeur arrêté (`rotate_eph` remplace le routeur éphémère), et chaque entrée
+/// orpheline comptait pour toujours dans le plafond — huit abandons, et toute connexion entrante
+/// était refusée « busy » jusqu'au redémarrage (audit 2026-11).
+struct DemandeEnAttente {
+    incoming: Incoming,
+    id: u64,
+}
+
+impl Drop for DemandeEnAttente {
+    fn drop(&mut self) {
+        self.incoming.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+impl Incoming {
+    /// Enregistre une demande SI le plafond n'est pas atteint. Contrôle ET insertion se font sous le
+    /// même verrou : avant, deux demandes simultanées passaient toutes deux le contrôle avant que
+    /// l'une n'insère. Renvoie la garde (qui libère la place) et le canal de la réponse.
+    fn enregistrer(&self) -> Option<(DemandeEnAttente, tokio::sync::oneshot::Receiver<bool>)> {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if p.len() >= MAX_PENDING_INCOMING {
+            return None;
+        }
+        let id = self.counter.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        p.insert(id, tx);
+        Some((DemandeEnAttente { incoming: self.clone(), id }, rx))
+    }
+}
+
 /// Réponse de l'utilisateur à une demande de connexion entrante.
 pub fn respond_incoming(incoming: &Incoming, id: u64, accept: bool) {
     if let Some(tx) = incoming.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
@@ -265,17 +298,13 @@ impl ProtocolHandler for Ghost {
         // + un invoke `fingerprint` chacun) — de quoi rendre la fenêtre inutilisable.
         // On refuse EN SILENCE au-delà du plafond : émettre un événement remplacerait un
         // flot de tâches par un flot d'événements, c'est-à-dire le même déni de service.
-        {
-            let n = self.incoming.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
-            if n >= MAX_PENDING_INCOMING {
-                connection.close(0u32.into(), b"busy");
-                return Ok(());
-            }
-        }
-        // Demander l'autorisation à l'utilisateur (toujours), avec délai de 45 s.
-        let id = self.incoming.counter.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-        self.incoming.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        // Demander l'autorisation à l'utilisateur (toujours), avec délai de 45 s. `enregistrer`
+        // contrôle le plafond ET inscrit la demande ; la garde rend la place quoi qu'il arrive.
+        let Some((demande, rx)) = self.incoming.enregistrer() else {
+            connection.close(0u32.into(), b"busy");
+            return Ok(());
+        };
+        let id = demande.id;
         let _ = self
             .app
             .emit("ghost-incoming", serde_json::json!({ "id": id, "peer": peer }));
@@ -283,7 +312,7 @@ impl ProtocolHandler for Ghost {
             tokio::time::timeout(std::time::Duration::from_secs(45), rx).await,
             Ok(Ok(true))
         );
-        self.incoming.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        drop(demande); // rend la place tout de suite, avant la suite de la session
         if !accepted {
             connection.close(0u32.into(), b"refused");
             let _ = self
@@ -3827,5 +3856,59 @@ mod tests {
         let absent = std::env::temp_dir().join("gl-cle-usb-absente");
         assert_eq!(super::dossier_de_reception_au_demarrage(Some(absent.clone())), (Some(absent), None));
         assert_eq!(super::dossier_de_reception_au_demarrage(None), (None, None));
+    }
+
+    // ---- Demandes de connexion entrantes en attente ----
+
+    /// RÉGRESSION (audit 2026-11) : iroh abandonne les tâches d'un routeur arrêté (`rotate_eph`
+    /// remplace le routeur éphémère) ; `accept` était alors interrompu à son `.await` et le
+    /// `remove` placé APRÈS l'attente ne s'exécutait jamais. Les entrées orphelines comptaient
+    /// pour toujours dans le plafond de 8 : après huit abandons, toute connexion entrante était
+    /// refusée « busy » jusqu'au redémarrage de l'application.
+    #[tokio::test]
+    async fn une_demande_abandonnee_en_pleine_attente_libere_sa_place() {
+        let incoming = super::Incoming::default();
+        let mut taches = Vec::new();
+        for _ in 0..super::MAX_PENDING_INCOMING {
+            let inc = incoming.clone();
+            taches.push(tokio::spawn(async move {
+                let (_demande, rx) = inc.enregistrer().expect("sous le plafond");
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(45), rx).await;
+            }));
+        }
+        let t = std::time::Instant::now();
+        while incoming.pending.lock().unwrap().len() < super::MAX_PENDING_INCOMING {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "les demandes ne se sont jamais inscrites");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(incoming.enregistrer().is_none(), "plafond atteint : la 9e est refusée");
+        // Le routeur est arrêté : toutes les tâches sont abandonnées en pleine attente.
+        for t in &taches {
+            t.abort();
+        }
+        for t in taches {
+            let _ = t.await;
+        }
+        assert_eq!(incoming.pending.lock().unwrap().len(), 0, "les demandes abandonnées doivent libérer leur place");
+        assert!(incoming.enregistrer().is_some(), "une nouvelle demande légitime doit pouvoir passer");
+    }
+
+    /// Le contrôle du plafond et l'insertion se font sous le MÊME verrou : avant, deux demandes
+    /// simultanées passaient toutes deux le contrôle avant que l'une n'insère.
+    #[test]
+    fn le_plafond_de_demandes_en_attente_tient_en_concurrence() {
+        let incoming = super::Incoming::default();
+        let depart = std::sync::Arc::new(std::sync::Barrier::new(32));
+        let fils: Vec<_> = (0..32)
+            .map(|_| {
+                let (inc, d) = (incoming.clone(), depart.clone());
+                std::thread::spawn(move || {
+                    d.wait();
+                    inc.enregistrer()
+                })
+            })
+            .collect();
+        let obtenues: Vec<_> = fils.into_iter().filter_map(|f| f.join().unwrap()).collect();
+        assert_eq!(obtenues.len(), super::MAX_PENDING_INCOMING, "exactement le plafond, ni plus ni moins");
     }
 }
