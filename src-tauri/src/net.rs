@@ -468,6 +468,20 @@ fn migrer_ancien_emplacement(path: &Path, legacy: &Path) {
     }
 }
 
+/// Ouvre `path` en écriture, en CRÉATION EXCLUSIVE : ne tronque rien et ne suit pas un lien
+/// préexistant (physique ou symbolique) placé à cet emplacement. Unix : mode 0600 dès la
+/// création, sans fenêtre pendant laquelle la clé serait lisible par d'autres.
+fn creer_exclusif(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
 /// Met de côté, sans JAMAIS écraser quoi que ce soit, un fichier d'identité que l'on ne sait pas
 /// lire : copie octet pour octet vers `<nom>.illisible-<horodatage>` (suffixe `-n` si un incident
 /// de la même seconde l'a déjà pris), puis retrait de l'original. L'original n'est retiré
@@ -482,7 +496,7 @@ fn mettre_de_cote(path: &Path) -> std::io::Result<PathBuf> {
     for n in 0u32..1000 {
         let suffixe = if n == 0 { String::new() } else { format!("-{n}") };
         let cible = path.with_file_name(format!("{nom}.illisible-{secs}{suffixe}"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cible) {
+        match creer_exclusif(&cible) {
             Ok(mut out) => {
                 let copie = (|| -> std::io::Result<()> {
                     let mut src = std::fs::File::open(path)?;
@@ -592,15 +606,19 @@ fn ecrire_atomiquement(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let nom = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = path.with_file_name(format!("{nom}.tmp"));
     let fin = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        // Création EXCLUSIVE : un temporaire ORPHELIN (plantage en pleine écriture) ou un lien posé
+        // à cet emplacement n'est pas suivi. On retire ce qui l'occupe (le LIEN lui-même, jamais sa
+        // cible) puis on recrée : un lien replanté entre-temps fait échouer la création, pas suivre.
+        let mut f = match creer_exclusif(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&tmp)?;
+                creer_exclusif(&tmp)?
+            }
+            r => r?,
+        };
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
         std::fs::rename(&tmp, path)
     })();
     if fin.is_err() {
@@ -3720,6 +3738,46 @@ mod tests {
         assert_eq!(relue.cle.to_bytes(), origine.cle.to_bytes(), "même identité après le verrou");
         assert!(relue.avis.is_none());
         assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Le temporaire de l'identité est créé en EXCLUSIVITÉ : un lien préexistant (physique ou
+    /// symbolique) à son emplacement n'est PAS suivi — la clé n'est pas écrite dans le fichier
+    /// qu'il désigne (revue de sécurité du commit d'identité).
+    #[test]
+    fn identite_le_temporaire_ne_suit_pas_un_lien_prepose() {
+        let d = dossier_identite("temporaire-lien");
+        let chemin = d.join("identity.key");
+        let victime = d.join("victime.txt");
+        std::fs::write(&victime, b"CONTENU A NE PAS TOUCHER").unwrap();
+        if std::fs::hard_link(&victime, d.join("identity.key.tmp")).is_err() {
+            eprintln!("liens physiques indisponibles sur ce volume : test non concluant");
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let i = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(
+            std::fs::read(&victime).unwrap(),
+            b"CONTENU A NE PAS TOUCHER",
+            "le fichier visé par le lien doit rester intact"
+        );
+        let relue = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(i.cle.to_bytes(), relue.cle.to_bytes(), "l'identité est bien enregistrée malgré le lien");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Garde contre l'excès inverse : un temporaire ORPHELIN (plantage au milieu d'une écriture)
+    /// ne doit pas empêcher d'enregistrer l'identité pour toujours.
+    #[test]
+    fn identite_un_temporaire_orphelin_n_empeche_pas_l_enregistrement() {
+        let d = dossier_identite("temporaire-orphelin");
+        let chemin = d.join("identity.key");
+        std::fs::write(d.join("identity.key.tmp"), b"reste d'un plantage").unwrap();
+        let i = super::charger_identite(&chemin, &d.join("absent"));
+        assert!(i.avis.is_none(), "{:?}", i.avis);
+        let relue = super::charger_identite(&chemin, &d.join("absent"));
+        assert_eq!(i.cle.to_bytes(), relue.cle.to_bytes(), "l'identité a bien été enregistrée");
+        assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()], "plus de temporaire orphelin");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
