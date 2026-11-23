@@ -270,12 +270,84 @@ async fn read_image_bytes(
     Ok(tauri::ipc::Response::new(octets))
 }
 
+/// Vers quelle machine pointe un chemin ? (voir `classer_unc`)
+enum CibleUnc {
+    /// Pas un chemin UNC : lecteur local ordinaire (préfixes `\\?\` et `\\.\` compris).
+    NonUnc,
+    /// UNC vers UNE AUTRE machine (NAS, redirection de dossiers d'entreprise…).
+    Distant,
+    /// UNC vers CETTE machine, sur le partage administratif d'un lecteur (`C$`) : le chemin local
+    /// équivalent.
+    LocalLecteur(String),
+    /// UNC vers CETTE machine, sur un partage dont on ne retrouve pas le dossier.
+    LocalInconnu,
+}
+
+/// L'hôte d'un chemin UNC désigne-t-il CETTE machine ? Boucle locale, nom de la machine, nom
+/// qualifié. LIMITE ASSUMÉE : les autres adresses IP de la machine et ses alias DNS ne sont pas
+/// reconnus (il faudrait interroger les cartes réseau).
+fn hote_est_local(hote: &str, nom_machine: &str) -> bool {
+    let h = hote.to_lowercase();
+    let m = nom_machine.to_lowercase();
+    h == "localhost"
+        || h == "."
+        || h.starts_with("127.")
+        || h == "0--1.ipv6-literal.net"
+        || (!m.is_empty() && (h == m || h.starts_with(&format!("{m}."))))
+}
+
+/// `\\localhost\C$\Windows` est un autre NOM du dossier local `C:\Windows` : une liste de dossiers
+/// interdits comparée sur les chemins canoniques ne le voit pas. On reconnaît ici ces formes.
+fn classer_unc(chemin: &str, nom_machine: &str) -> CibleUnc {
+    let s = chemin.replace('/', "\\");
+    let reste = if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
+        r
+    } else if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return CibleUnc::NonUnc;
+    } else if let Some(r) = s.strip_prefix(r"\\") {
+        r
+    } else {
+        return CibleUnc::NonUnc;
+    };
+    let mut parts = reste.splitn(3, '\\');
+    let hote = parts.next().unwrap_or("");
+    let partage = parts.next().unwrap_or("");
+    let suite = parts.next().unwrap_or("");
+    if !hote_est_local(hote, nom_machine) {
+        return CibleUnc::Distant;
+    }
+    let p = partage.as_bytes();
+    if p.len() == 2 && p[0].is_ascii_alphabetic() && p[1] == b'$' {
+        return CibleUnc::LocalLecteur(format!("{}:\\{}", p[0] as char, suite));
+    }
+    CibleUnc::LocalInconnu
+}
+
+/// Chemin sous une forme comparable : séparateurs `\`, sans préfixe `\\?\` / `\\.\`, sans `\` final,
+/// casse ignorée (NTFS l'ignore).
+fn forme_comparable(s: &str) -> String {
+    let t = s.replace('/', "\\");
+    let t = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix(r"\\.\")).unwrap_or(t.as_str()).to_lowercase();
+    t.trim_end_matches('\\').to_string()
+}
+
+/// `cible` est-il `dossier` ou se trouve-t-il dessous ? Un dossier VOISIN (`C:\Windows2`) n'est
+/// pas sous `C:\Windows`. Un dossier vide n'interdit rien.
+fn est_sous(cible: &str, dossier: &str) -> bool {
+    let (c, d) = (forme_comparable(cible), forme_comparable(dossier));
+    !d.is_empty() && (c == d || c.starts_with(&format!("{d}\\")))
+}
+
 /// Dossiers où un fichier reçu s'exécuterait tout seul (Démarrage), ou qui hébergent
 /// l'identité de l'app. ATTÉNUATION, pas clôture : une liste ne couvre ni les dossiers
 /// d'auto-démarrage des autres applis, ni le dépôt d'une DLL à côté d'un exe inscriptible.
 /// La vraie protection reste le consentement, qui affiche désormais la destination.
+///
+/// Échoue FERMÉ : un chemin qui existe mais que l'on ne sait pas résoudre est refusé, et un
+/// chemin qui n'existe pas encore est jugé sur sa forme écrite (il pourrait y être créé plus
+/// tard) — sans pour autant refuser un dossier ordinaire simplement absent (clé USB débranchée).
+/// Les formes UNC de CETTE machine (`\\localhost\C$\…`) sont ramenées au lecteur local.
 fn dossier_interdit(p: &std::path::Path) -> bool {
-    let Ok(cible) = p.canonicalize() else { return false };
     let mut interdits: Vec<std::path::PathBuf> = Vec::new();
     if let Some(d) = dirs::data_dir() {
         interdits.push(d.join(r"Microsoft\Windows\Start Menu\Programs\Startup"));
@@ -290,10 +362,30 @@ fn dossier_interdit(p: &std::path::Path) -> bool {
     if let Ok(sr) = std::env::var("SystemRoot") {
         interdits.push(std::path::PathBuf::from(sr));
     }
-    interdits
-        .iter()
-        .filter_map(|d| d.canonicalize().ok())
-        .any(|d| cible.starts_with(d))
+    // Chaque dossier sensible sous sa forme écrite ET sa forme canonique : l'une peut ne pas exister
+    // sur cette machine, l'autre peut diverger de la première (liens, jonctions, casse).
+    let mut formes: Vec<String> = Vec::new();
+    for d in &interdits {
+        formes.push(d.to_string_lossy().to_string());
+        if let Ok(c) = d.canonicalize() {
+            formes.push(c.to_string_lossy().to_string());
+        }
+    }
+    let (cible, resolu) = match p.canonicalize() {
+        Ok(c) => (c.to_string_lossy().to_string(), true),
+        Err(_) => (p.to_string_lossy().to_string(), false),
+    };
+    let machine = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let cible = match classer_unc(&cible, &machine) {
+        CibleUnc::LocalInconnu => return true,
+        CibleUnc::LocalLecteur(local) => local,
+        CibleUnc::NonUnc | CibleUnc::Distant => cible,
+    };
+    if formes.iter().any(|f| est_sous(&cible, f)) {
+        return true;
+    }
+    // Un dossier qui EXISTE mais que l'on n'arrive pas à résoudre ne peut pas être déclaré sûr.
+    !resolu && p.exists()
 }
 
 /// Définit le dossier de réception. Chaîne vide = revenir au défaut (Téléchargements).
@@ -878,7 +970,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{chemin_autorise, dossier_interdit, signed_file_name, DroppedPaths, MAX_DROPPED};
+    use super::{chemin_autorise, classer_unc, dossier_interdit, est_sous, signed_file_name, CibleUnc, DroppedPaths, MAX_DROPPED};
     /// Registre des fichiers reçus : ici, aucun.
     fn rien_recu(_: &std::path::Path) -> bool {
         false
@@ -1091,5 +1183,89 @@ mod tests {
         assert!(!ids.is_empty(), "la vue doit au moins avoir core:default");
         let hors_noyau: Vec<&String> = ids.iter().filter(|i| !i.starts_with("core:")).collect();
         assert!(hors_noyau.is_empty(), "permissions de plugin accordées à la WebView : {hors_noyau:?}");
+    }
+
+    // ---- Dossier de réception : formes UNC de cette machine, chemins illisibles ----
+
+    #[test]
+    fn un_chemin_unc_vers_cette_machine_est_ramene_au_lecteur_local() {
+        let machine = "PC-JEAN";
+        // (chemin saisi ou canonique, chemin local équivalent) — attendus écrits à la main.
+        for (unc, local) in [
+            (r"\\?\UNC\localhost\C$\Users\jean\Startup", r"C:\Users\jean\Startup"),
+            (r"\\localhost\c$\Windows", r"c:\Windows"),
+            (r"\\127.0.0.1\D$\Temp", r"D:\Temp"),
+            (r"\\127.12.0.9\D$", r"D:\"),
+            (r"\\pc-jean\E$\x", r"E:\x"),               // nom de la machine, casse ignorée
+            (r"\\PC-JEAN.corp.local\C$\x", r"C:\x"),    // nom qualifié
+            (r"\\0--1.ipv6-literal.net\C$\x", r"C:\x"), // ::1
+        ] {
+            match classer_unc(unc, machine) {
+                CibleUnc::LocalLecteur(l) => assert_eq!(l, local, "{unc}"),
+                _ => panic!("{unc} doit être reconnu comme un partage de CETTE machine"),
+            }
+        }
+        // Partage local qui n'est pas un lecteur administratif : on ne sait pas où il mène.
+        assert!(matches!(classer_unc(r"\\localhost\docs\recus", machine), CibleUnc::LocalInconnu));
+    }
+
+    #[test]
+    fn un_chemin_ordinaire_ou_vers_une_autre_machine_n_est_pas_local() {
+        let machine = "PC1";
+        for chemin in [
+            r"\\nas01\partage\recus",
+            r"\\?\UNC\nas01\users$\jean\Downloads", // redirection de dossiers d'entreprise : légitime
+            r"\\pc10\C$\x", // commence comme le nom de la machine, mais c'est UNE AUTRE machine
+            r"\\pc1x.corp\C$\x",
+        ] {
+            assert!(matches!(classer_unc(chemin, machine), CibleUnc::Distant), "{chemin}");
+        }
+        for chemin in [r"C:\Users\jean", r"\\?\C:\Users\jean", r"D:\recus", r"\\.\C:\x"] {
+            assert!(matches!(classer_unc(chemin, machine), CibleUnc::NonUnc), "{chemin}");
+        }
+    }
+
+    #[test]
+    fn la_comparaison_de_dossiers_ignore_la_casse_et_respecte_les_frontieres() {
+        assert!(est_sous(r"C:\Windows", r"C:\Windows"));
+        assert!(est_sous(r"c:\WINDOWS\System32", r"C:\Windows"));
+        assert!(est_sous(r"\\?\C:\Windows\Temp", r"C:\Windows\"));
+        assert!(est_sous(r"\\.\C:\Windows\x", r"C:\Windows"));
+        assert!(est_sous("C:/Windows/x", r"C:\Windows"));
+        assert!(!est_sous(r"C:\Windows2", r"C:\Windows"), "un dossier VOISIN n'est pas sous le dossier");
+        assert!(!est_sous(r"C:\Users\jean", r"C:\Windows"));
+        assert!(!est_sous(r"C:\Windows", ""), "un dossier interdit vide n'interdit rien");
+    }
+
+    /// RÉGRESSION : `\\localhost\C$\Windows` se canonicalisait en `\\?\UNC\localhost\C$\Windows` (ou
+    /// échouait, ce qui valait « autorisé »), jamais « sous » `\\?\C:\Windows` : la liste des dossiers
+    /// interdits se contournait par le partage administratif de la machine elle-même.
+    #[test]
+    fn un_partage_administratif_local_ne_contourne_pas_les_dossiers_interdits() {
+        let Ok(sr) = std::env::var("SystemRoot") else { return };
+        if sr.len() < 4 || sr.as_bytes()[1] != b':' {
+            return;
+        }
+        let alias = format!(r"\\localhost\{}$\{}\System32", &sr[..1], &sr[3..]);
+        assert!(dossier_interdit(std::path::Path::new(&alias)), "{alias}");
+    }
+
+    /// RÉGRESSION : un chemin qui ne se canonicalisait pas valait « autorisé » (échec ouvert).
+    /// Un dossier encore inexistant mais situé sous un dossier interdit y serait créé plus tard.
+    #[test]
+    fn un_dossier_inexistant_sous_un_dossier_interdit_est_refuse() {
+        let Ok(sr) = std::env::var("SystemRoot") else { return };
+        let futur = std::path::Path::new(&sr).join("gl-dossier-qui-n-existe-pas");
+        assert!(!futur.exists());
+        assert!(dossier_interdit(&futur), "créé plus tard, il serait sous Windows");
+    }
+
+    /// Garde contre l'excès inverse : une clé USB débranchée (dossier absent, mais ordinaire) ne
+    /// doit pas être traitée comme interdite — sinon son dossier de réception serait perdu.
+    #[test]
+    fn un_dossier_inexistant_ordinaire_reste_accepte() {
+        let absent = std::env::temp_dir().join("gl-cle-usb-debranchee");
+        let _ = std::fs::remove_dir_all(&absent);
+        assert!(!dossier_interdit(&absent));
     }
 }

@@ -740,6 +740,24 @@ fn save_download_dir(dir: &str) {
     let _ = std::fs::write(&path, dir.trim());
 }
 
+/// Valide le dossier de réception relu de `download_dir.txt` au démarrage : jusqu'ici il était
+/// repris tel quel, sans aucune des vérifications de `set_download_dir`. Un dossier INTERDIT
+/// (Démarrage, Windows, données de l'app) est écarté : `(None, Some(avis))`, l'appelant efface
+/// alors le fichier. Un dossier simplement ABSENT (clé USB débranchée) est conservé : le perdre
+/// serait pire.
+fn dossier_de_reception_au_demarrage(lu: Option<PathBuf>) -> (Option<PathBuf>, Option<String>) {
+    match lu {
+        Some(d) if crate::dossier_interdit(&d) => {
+            let avis = format!(
+                "Ton dossier de réception « {} » est refusé : un fichier reçu pourrait s'y exécuter tout seul (Démarrage, Windows) ou toucher à l'identité de ghost link. Retour au dossier Téléchargements ; choisis-en un autre dans les Réglages.",
+                d.display()
+            );
+            (None, Some(avis))
+        }
+        autre => (autre, None),
+    }
+}
+
 /// Définit (et mémorise) le dossier de réception. Chaîne vide = défaut (Téléchargements).
 pub fn set_download_dir(settings: &Settings, path: &str) {
     let p = path.trim();
@@ -2036,7 +2054,12 @@ pub async fn start(app: AppHandle) -> anyhow::Result<Net> {
     let recv_cancel = Arc::new(AtomicBool::new(false));
     let settings = Settings::default();
     let mut startup_notices: Vec<String> = Vec::new();
-    if let Some(dir) = load_download_dir() {
+    let (dossier, avis_dossier) = dossier_de_reception_au_demarrage(load_download_dir());
+    if let Some(a) = avis_dossier {
+        save_download_dir(""); // ne pas le reprendre (ni le re-signaler) au prochain lancement
+        startup_notices.push(a);
+    }
+    if let Some(dir) = dossier {
         *settings.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
     // Contrôle d'accès relu AVANT la construction des routeurs (ligne ~1459) : ceux-ci
@@ -3781,5 +3804,28 @@ mod tests {
         assert_eq!(i.cle.to_bytes(), relue.cle.to_bytes(), "l'identité a bien été enregistrée");
         assert_eq!(entrees_commencant_par(&d, ""), vec!["identity.key".to_string()], "plus de temporaire orphelin");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- Dossier de réception relu au démarrage ----
+
+    /// RÉGRESSION : download_dir.txt était relu sans AUCUNE validation. Un dossier interdit
+    /// enregistré avant la validation (ou écrit par un autre processus) devenait la racine
+    /// d'écriture des fichiers reçus.
+    #[test]
+    fn un_dossier_de_reception_interdit_est_ecarte_au_demarrage() {
+        let Ok(sr) = std::env::var("SystemRoot") else { return };
+        let (garde, avis) = super::dossier_de_reception_au_demarrage(Some(std::path::PathBuf::from(&sr)));
+        assert_eq!(garde, None, "un dossier interdit ne doit pas être repris");
+        let avis = avis.expect("l'utilisateur doit être prévenu");
+        assert!(avis.contains(&sr), "l'avis doit nommer le dossier écarté : {avis}");
+    }
+
+    /// Garde contre l'excès inverse : un dossier absent (clé USB débranchée) ou ordinaire est
+    /// conservé tel quel, sans avis.
+    #[test]
+    fn un_dossier_de_reception_absent_ou_ordinaire_est_conserve_au_demarrage() {
+        let absent = std::env::temp_dir().join("gl-cle-usb-absente");
+        assert_eq!(super::dossier_de_reception_au_demarrage(Some(absent.clone())), (Some(absent), None));
+        assert_eq!(super::dossier_de_reception_au_demarrage(None), (None, None));
     }
 }
