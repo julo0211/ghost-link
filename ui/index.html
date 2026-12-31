@@ -32,6 +32,7 @@
   --accent:#5865f2;   /* blurple */
   --accent-h:#4752c4;
   --good:#23a55a;     /* en ligne */
+  --appaire:#1a7f45;  /* badge « appairé » : le même vert partout (--good est cyan dans deux habillages) */
   --warn:#f0b132;
   --bad:#da373c;      /* danger / retirer */
   --hair:#26282c;     /* séparateurs */
@@ -205,7 +206,7 @@ section[data-view]{flex:1 1 auto;min-height:0}
 .warn-note{font-size:12.5px;color:#f0c674;background:rgba(240,177,50,.08);border:1px solid rgba(240,177,50,.22);border-radius:8px;padding:10px 12px;margin:12px 0 16px;text-align:center;line-height:1.45}
 label{display:block;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.02em;color:var(--muted);margin:14px 2px 7px}
 input[type=text],textarea,select{width:100%;background:var(--dark);color:var(--text);border:none;border-radius:8px;padding:10px 13px;font-size:14.5px;font-family:inherit}
-input.mono,textarea.mono{font-family:ui-monospace,'Cascadia Code',monospace;font-size:13px}
+input.mono,textarea.mono,span.mono{font-family:ui-monospace,'Cascadia Code',monospace;font-size:13px}
 textarea{resize:vertical;min-height:54px}
 input:focus,textarea:focus,select:focus{outline:none;box-shadow:0 0 0 1px var(--accent)}
 input::placeholder,textarea::placeholder{color:var(--faint)}
@@ -242,6 +243,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
    Petit marqueur 🔊 fixe après le nom, pas d'animation. */
 .mem.inbooth .grow::after{content:"🔊";margin-left:6px;font-size:11px;opacity:.85}
 .mem:hover{background:var(--hover)}
+.mem .sec-badge{flex:0 0 auto;margin-left:0;white-space:nowrap}
 
 /* ---------- Modale réglages ---------- */
 .modal-wrap{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:flex-start;justify-content:center;padding:48px 16px;overflow:auto;z-index:50}
@@ -314,6 +316,100 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
 [data-skin="humain"] .item,[data-skin="humain"] .msg,[data-skin="humain"] .pill,[data-skin="humain"] .send,[data-skin="humain"] .btn,[data-skin="humain"] .mini,[data-skin="humain"] .composer input,[data-skin="humain"] .addrow input{border-radius:16px}
 [data-skin="humain"] .av{border-radius:50%}
 [data-skin="humain"] .msg{padding:11px 16px}
+    .xfer-ico { font-size: 18px; }
+    /* Anciens attributs style="" (couche 9). Ils n'ont JAMAIS été appliqués en build de
+       production : Tauri pose un nonce sur le <style> ci-dessus, et un nonce annule
+       'unsafe-inline' pour les attributs. Devenus classes, ils s'appliquent sans 'unsafe-inline'.
+       !important reproduit la priorité d'un attribut style sur les règles d'auteur. */
+    .st-1 { margin-top:2px !important; }
+    .st-2 { flex:1 1 auto !important;width:auto !important; }
+    .st-3 { margin-top:8px !important; }
+    .st-4 { margin-top:12px !important; }
+    .st-5 { margin-top:5px !important; }
+    .st-6 { flex:1 !important;min-width:0 !important; }
+    .st-7 { margin:0 !important; }
+    .st-8 { font-size:18px !important; }
+    .st-9 { display:flex !important;flex-direction:column !important;gap:7px !important;margin-bottom:12px !important; }
+    .st-10 { display:flex !important;gap:10px !important;align-items:center !important; }
+    .st-11 { flex-wrap:wrap !important;gap:8px !important; }
+    .st-12 { flex:1 1 200px !important;flex-wrap:wrap !important;gap:8px !important;min-width:0 !important; }
+    .st-13 { flex:1 1 200px !important;width:auto !important;min-width:0 !important;font-size:12px !important; }
+    .st-14 { display:grid !important;grid-template-columns:repeat(auto-fill,minmax(180px,1fr)) !important;gap:8px !important;padding:10px 14px !important;max-height:46vh !important;overflow:auto !important;flex:0 0 auto !important; }
+    .st-15 { justify-content:space-between !important;flex-wrap:nowrap !important; }
+    .st-16 { gap:6px !important;margin-bottom:8px !important; }
+    .st-17 { font-size:13px !important;opacity:.8 !important; }
+    .st-18 { flex:1 !important; }
+    .st-19 { margin:14px 0 4px !important; }
+    .st-20 { margin:16px 0 4px !important; }
+    .st-21 { max-height:38vh !important;overflow:auto !important; }
+    .st-22 { margin:18px 0 4px !important; }
+    .st-23 { flex:1 !important;width:auto !important;min-width:0 !important;font-size:12px !important; }
+    .st-24 { margin-top:16px !important;cursor:pointer !important;gap:8px !important;display:flex !important; }
+    .st-25 { width:auto !important;flex:0 0 auto !important; }
+    .st-26 { font-size:13.5px !important;color:var(--text) !important; }
+    .st-27 { cursor:pointer !important;gap:8px !important;display:flex !important; }
+    .st-28 { margin:4px 0 0 !important; }
+    .st-29 { margin-top:10px !important; }
+    .st-30 { margin:12px 0 4px !important; }
+    .st-31 { margin:6px 0 0 !important; }
+    .st-32 { margin-top:14px !important;cursor:pointer !important;gap:8px !important;display:flex !important; }
+    .st-33 { margin-top:18px !important;border-top:1px solid var(--hair) !important;padding-top:14px !important; }
+    .st-34 { margin:8px 0 0 !important; }
+/* ---------- Couches 2 et 8 : coffre, appairage, statut de sécurité des amis (securite.ts) ---------- */
+.sec-badge{font-size:10px;font-weight:700;border-radius:4px;padding:1px 5px;margin-left:6px;vertical-align:middle;color:#fff;background:var(--faint)}
+.sec-badge.appaire{background:var(--appaire)}
+.sec-badge.epingle{background:var(--warn);color:#1a1300}
+.sec-badge.cle-changee{background:var(--bad)}
+.banner.alerte{border-left-color:var(--bad)}
+#noticeText{white-space:pre-line;min-width:0;flex:1 1 60%;overflow-wrap:anywhere}
+input[type=password]{width:100%;background:var(--dark);color:var(--text);border:none;border-radius:8px;padding:10px 13px;font-size:14.5px;font-family:inherit;margin-top:8px}
+.code-appairage{font-family:ui-monospace,monospace;font-size:17px;font-weight:700;letter-spacing:1px;color:var(--accent);word-break:break-all;line-height:1.6;user-select:all}
+.coffre-erreur{color:var(--bad);font-size:13px;margin:10px 0 0;line-height:1.45}
+/* Couche 7 : sauvegarde de secours. Les parts ne se sélectionnent pas (le presse-papiers de
+   Windows peut garder un historique, voire le synchroniser) : on les recopie à la main. */
+.secours-part{user-select:none;font-size:15px}
+.modal-haute{max-height:92vh;overflow-y:auto}
+.modal textarea{margin-top:8px}
+.secours-verif{display:flex;align-items:center;gap:10px;margin-top:8px}
+.secours-verif .hint{flex:0 0 190px;margin:0}
+/* Couche 0 : vérification de ce PC (machine.ts). Une ligne par constat, marque d'état en tête. */
+.machine-liste{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.machine-liste:empty{display:none}
+.machine-ligne{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border-radius:8px;background:var(--rail);border-left:3px solid var(--faint)}
+.machine-ligne.alerte{border-left-color:var(--bad)}
+.machine-ligne.info{border-left-color:var(--warn)}
+.machine-ligne.ok{border-left-color:var(--good)}
+.machine-marque{flex:0 0 64px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
+.machine-marque.alerte{color:var(--bad)}
+.machine-marque.info{color:var(--warn)}
+.machine-marque.ok{color:var(--good)}
+.machine-texte{min-width:0;flex:1}
+.machine-texte strong{font-size:13.5px;color:var(--text)}
+.machine-detail{font-size:13px;color:var(--text);margin:2px 0 0}
+.machine-conseil{margin:2px 0 0}
+/* Couche 5 : masque jetable */
+.sec-badge.masque{background:var(--good);color:#0d0e1a}
+.sec-badge.masque.attente{background:var(--warn);color:#1a1300}
+.sec-badge.masque.ko{background:var(--bad);color:#fff}
+#masquePastille{flex:0 0 auto;margin-left:0}
+.msg .masque-note{font-size:11px;font-weight:700;margin-top:2px;opacity:.9}
+.msg.non-masque{border-left:3px solid var(--bad)}
+#masqueLimites{white-space:pre-line}
+#groupeMasqueNote{padding:0 16px;flex:0 0 auto}
+/* Le statut reste à l'écran quoi que la modale montre au-dessus : dernier élément d'un contenu plus haut
+   qu'elle, il répondait sinon hors de vue. Il couvre aussi la marge basse de la modale (22 px). */
+#masqueStatut{position:sticky;bottom:-22px;margin:12px -22px -22px;padding:10px 22px 16px;background:var(--chat);border-top:1px solid var(--hair)}
+/* Ligne d'un ami. Au repos, ses boutons ne prennent aucune place et le nom (premier élément) se coupe avant
+   ses badges, toujours visibles ; boutons montrés, c'est le nom qui passe d'abord. */
+#friendsList .iconx{margin-left:-10px}
+#friendsList .item:not(:hover):not(:focus-within) .iconx{width:0;padding:0;overflow:hidden}
+#friendsList .item:focus-within .iconx{opacity:1}
+#friendsList .grow{display:flex;align-items:center}
+#friendsList .grow > *{flex:0 0 auto}
+#friendsList .grow > span:first-child{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#friendsList .item:not(:hover):not(:focus-within) .grow > span:first-child{flex-shrink:1;min-width:0}
+/* La pastille réduit la place du nom : une ligne coupée par « … », jamais trois dans un bandeau de 48 px. */
+#peerLabel,#peerLabel + .meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 </head>
 <body>
@@ -331,10 +427,17 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
   <div class="banners">
     <!-- Notice persistante (échec d'envoi, disque plein…) : le Journal est dans les Réglages, fermés par défaut. -->
     <div id="noticeBanner" class="banner hidden"><span id="noticeText"></span><span class="sp"></span><button class="pill" id="btnNoticeOk">OK</button></div>
+    <!-- Couches 2 et 8 (securite.ts) : coffre fermé, clé d'un ami changée. -->
+    <!-- Couche 0 (machine.ts) : proposition du premier lancement, tant que le réglage n'a pas de réponse. -->
+    <div id="machineOffre" class="banner hidden"><span>🛡️ ghost link peut vérifier, à chaque démarrage et en lecture seule, que ce PC protège tes clés (disque chiffré, mémoire pas recopiée en clair, coffre créé…). Il ne change rien au PC.</span><span class="sp"></span><button class="pill go" id="btnMachineOui">Activer la vérification</button><button class="pill" id="btnMachineNon">Non merci</button></div>
+    <div id="coffreBanner" class="banner hidden"><span id="coffreBannerText"></span><span class="sp"></span><button class="pill go" id="btnCoffreBanner">Ouvrir le coffre</button></div>
+    <div id="cleBanner" class="banner alerte hidden"><span id="cleText"></span><span class="sp"></span><button class="pill" id="btnCleAccepter">Accepter la nouvelle clé</button><button class="pill" id="btnCleRefuser">Refuser</button></div>
     <div id="freqBanner" class="banner hidden"><span id="freqText">Un pair veut t'ajouter en ami.</span><span class="sp"></span><button class="pill go" id="btnFreqAccept">Accepter</button><button class="pill" id="btnFreqRefuse">Refuser</button></div>
     <div id="incomingBanner" class="banner hidden"><span id="incomingText">Un pair veut se connecter.</span><span class="sp"></span><button class="pill go" id="btnAccept">Accepter</button><button class="pill" id="btnRefuse">Refuser</button></div>
     <div id="fileOfferBanner" class="banner hidden"><span id="fileOfferText">Réception d'un fichier.</span><span class="sp"></span><button class="pill go" id="btnFileAccept">Accepter</button><button class="pill" id="btnFileReject">Refuser</button></div>
     <div id="gfileOfferBanner" class="banner hidden"><span id="gfileOfferText">Réception d'un fichier de groupe.</span><span class="sp"></span><button class="pill go" id="btnGfileAccept">Accepter</button><button class="pill" id="btnGfileReject">Refuser</button></div>
+    <!-- Vote d'exclusion contre MOI atteint sur ma vue des membres en ligne seulement (groups.ts) : le groupe est gardé. -->
+    <div id="kickAvisBanner" class="banner alerte hidden"><span id="kickAvisText"></span><span class="sp"></span><button class="pill" id="btnKickAvisQuitter">Quitter le groupe</button><button class="pill" id="btnKickAvisRester">Garder le groupe</button></div>
     <div id="callOfferBanner" class="banner hidden"><span id="callOfferText">📞 Appel entrant…</span><span class="sp"></span><button class="pill go" id="btnCallAccept">Accepter</button><button class="pill" id="btnCallRefuse">Refuser</button></div>
     <div id="groupInviteBanner" class="banner hidden"><span id="groupInviteText">Invitation à un groupe.</span><span class="sp"></span><button class="pill go" id="btnJoinGroup">Rejoindre</button><button class="pill" id="btnDeclineGroup">Refuser</button></div>
     <div id="gcallBanner" class="banner hidden"><span id="gcallText">Appel de groupe en cours.</span><span class="sp"></span><button class="pill go" id="btnJoinGCall">Rejoindre</button><button class="pill" id="btnDeclineGCall">Refuser</button></div>
@@ -371,7 +474,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
           <div id="connStatus" class="conn s-idle"><span class="dot"></span><span class="conn-text">Déconnecté</span></div>
           <div class="big">👻</div>
           <p class="h">Se connecter à quelqu'un</p>
-          <p class="sub">Ouvre une session directe et chiffrée avec un pair.</p>
+          <p class="sub">Ouvre une session chiffrée de bout en bout avec un pair.</p>
           <div class="warn-note">🔒 Se connecter ≠ ajouter en ami. C'est une session temporaire : à la fermeture, le pair n'a plus aucun accès. « Ajouter en ami » est une action séparée et explicite.</div>
 
           <label>Code du pair (son code du moment ou permanent)</label>
@@ -382,22 +485,24 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
 
           <div class="or">tes codes à partager</div>
 
-          <label style="margin-top:2px">Ton nom d'affichage</label>
-          <div class="row"><input type="text" id="setName" placeholder="ex. ton pseudo" style="flex:1 1 auto;width:auto"><button class="btn sm" id="btnSaveName">Enregistrer</button></div>
+          <label class="st-1">Ton nom d'affichage</label>
+          <div class="row"><input class="st-2" type="text" id="setName" placeholder="ex. ton pseudo"><button class="btn sm" id="btnSaveName">Enregistrer</button></div>
 
           <div class="box">
             <div class="lbl"><span class="chip eph">JETABLE</span> 🎲 Code du moment</div>
             <p class="exp">Pour un premier contact (ex. quelqu'un croisé en jeu). Régénère-le ensuite — l'ancien ne marchera plus.</p>
             <input type="text" id="ephId" class="mono" readonly placeholder="(génération…)">
-            <div class="row" style="margin-top:8px"><button class="mini" id="btnCopyEph">📋 Copier</button><button class="mini" id="btnRotateEph">🔄 Changer</button></div>
+            <div class="row st-3"><button class="mini" id="btnCopyEph">📋 Copier</button><button class="mini" id="btnRotateEph">🔄 Changer</button></div>
           </div>
 
           <div class="box">
             <div class="lbl"><span class="chip perm">PERMANENT</span> 🔑 Code permanent — amis seulement</div>
             <p class="exp">Stable, c'est ton identité. Ne le donne qu'à des gens de confiance.</p>
             <input type="text" id="myId" class="mono" readonly placeholder="(masqué — clique sur Afficher)">
-            <div class="row" style="margin-top:8px"><button class="mini" id="btnId">👁 Afficher</button><button class="mini" id="btnCopyId">📋 Copier</button></div>
-            <div id="fpBox" class="hidden" style="margin-top:12px"><span class="hint">Empreinte (compare-la de vive voix) :</span><div class="fp" id="myFp" style="margin-top:5px"></div></div>
+            <div class="row st-3"><button class="mini" id="btnId">👁 Afficher</button><button class="mini" id="btnCopyId">📋 Copier</button></div>
+            <div id="fpBox" class="hidden st-4"><span class="hint">Empreinte de ce code (à comparer en personne) :</span><div class="fp st-5" id="myFp"></div></div>
+            <!-- Couche 2 (securite.ts) : visible quand le coffre est ouvert. -->
+            <div id="fpPqBox" class="hidden st-4"><span class="hint">Empreinte post-quantique (celle que tes amis voient ; à comparer en personne) :</span><div class="fp st-5" id="myFpPq"></div></div>
           </div>
         </div>
       </section>
@@ -407,29 +512,32 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
         <div id="sessionBox" class="fillcol">
           <div class="chead">
             <span class="av">👤</span>
-            <div style="flex:1;min-width:0"><div class="nm" id="peerLabel">Connecté</div><div class="meta">Session directe chiffrée de bout en bout</div></div>
+            <div class="st-6"><div class="nm" id="peerLabel">Connecté</div><div class="meta">Session chiffrée de bout en bout</div></div>
+            <!-- masque.ts --><span id="masquePastille" class="sec-badge masque hidden"></span>
           </div>
           <div class="actions">
             <button class="pill" id="btnCall">📞 Appel</button>
             <button class="pill hidden" id="btnMute">🔇 Couper le micro</button>
             <button class="pill" id="btnFreq">➕ Ajouter en ami</button>
             <button class="pill" id="btnDisconnect">⏏ Déconnecter</button>
-            <span class="hint" id="callStatus" style="margin:0"></span>
+            <span class="hint st-7" id="callStatus"></span>
           </div>
 
           <div class="filezone">
-            <div class="drop" id="drop"><span class="big">📄</span> Glisse un fichier ici pour l'envoyer</div>
+            <div class="drop" id="drop"><span class="big">📄</span> Glisse un fichier ici, ou clique « Choisir un fichier »</div>
             <div class="fileform">
-              <input type="text" id="filePath" class="mono" placeholder="…ou colle le chemin du fichier">
+              <!-- Lecture seule : montre le fichier choisi ou glissé, le seul que Rust accepte d'envoyer. -->
+              <input type="text" id="filePath" class="mono" readonly aria-label="Fichier à envoyer" placeholder="Aucun fichier choisi">
+              <button class="pill" id="btnChooseFile">📂 Choisir un fichier</button>
               <button class="pill go" id="btnSend">📤 Envoyer le fichier</button>
             </div>
-            <div id="sendBox" class="xfer-chip hidden"><span style="font-size:18px">📤</span><div class="meta"><div class="nm" id="sendName"></div><div class="bar"><i id="sendBar"></i></div></div><div class="pct" id="sendPct"></div><button class="mini hidden" id="btnCancelSend">Annuler</button></div>
-            <div id="recvBox" class="xfer-chip hidden"><span style="font-size:18px">📥</span><div class="meta"><div class="nm" id="recvName"></div><div class="bar"><i id="recvBar"></i></div></div><div class="pct" id="recvPct"></div><button class="mini" id="btnCancelRecv">Annuler</button></div>
+            <div id="sendBox" class="xfer-chip hidden"><span class="st-8">📤</span><div class="meta"><div class="nm" id="sendName"></div><div class="bar"><i id="sendBar"></i></div></div><div class="pct" id="sendPct"></div><button class="mini hidden" id="btnCancelSend">Annuler</button></div>
+            <div id="recvBox" class="xfer-chip hidden"><span class="st-8">📥</span><div class="meta"><div class="nm" id="recvName"></div><div class="bar"><i id="recvBar"></i></div></div><div class="pct" id="recvPct"></div><button class="mini" id="btnCancelRecv">Annuler</button></div>
           </div>
 
           <div id="chatCard" class="fillcol hidden">
             <div class="chat" id="chatLog"></div>
-            <div class="recv-region" id="recvList"><div class="hint" style="margin:0">Les fichiers reçus s'enregistrent dans ton dossier <b>Téléchargements</b>.</div></div>
+            <div class="recv-region" id="recvList"><div class="hint st-7">Les fichiers reçus s'enregistrent dans ton dossier <b>Téléchargements</b>.</div></div>
             <div class="composer"><button class="mini" id="btnChatImg" title="Envoyer une image">🖼️</button><input type="text" id="chatInput" placeholder="Écris un message…"><button class="send" id="btnChat">Envoyer</button></div>
           </div>
         </div>
@@ -444,7 +552,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
           <label>Nom du groupe</label>
           <input type="text" id="groupName" placeholder="Nom du groupe">
           <label>Membres</label>
-          <div id="groupFriends" style="display:flex;flex-direction:column;gap:7px;margin-bottom:12px"></div>
+          <div class="st-9" id="groupFriends"></div>
           <button class="btn" id="btnCreateGroup">➕ Créer le groupe</button>
         </div>
       </section>
@@ -454,7 +562,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
         <div id="groupChannelCard" class="fillcol hidden">
           <div class="chead">
             <span class="av">👪</span>
-            <div style="flex:1;min-width:0"><div class="nm" id="groupChannelName">Groupe</div><div class="meta" style="display:flex;gap:10px;align-items:center"><span id="groupMembersLine"></span><span id="groupVoiceCount"></span></div></div>
+            <div class="st-6"><div class="nm" id="groupChannelName">Groupe</div><div class="meta st-10"><span id="groupMembersLine"></span><span id="groupVoiceCount"></span></div></div>
             <button class="pill" id="btnCloseGroup">Fermer</button>
           </div>
           <div class="actions">
@@ -463,20 +571,22 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
             <button class="pill" id="btnGroupCam">📹 Caméra</button>
             <button class="pill" id="btnGroupScreen">🖥️ Écran</button>
             <button class="pill" id="btnAddMembers">➕ Membres</button>
-            <span class="hint" id="groupCallStatus" style="margin:0"></span>
+            <span class="hint st-7" id="groupCallStatus"></span>
           </div>
           <!-- Ajout de membres (repliable) : liste d'amis PAS encore dans le groupe. -->
-          <div id="addMembersPanel" class="actions nb hidden" style="flex-wrap:wrap;gap:8px">
-            <div id="addMembersFriends" class="row" style="flex:1 1 200px;flex-wrap:wrap;gap:8px;min-width:0"></div>
+          <div id="addMembersPanel" class="actions nb hidden st-11">
+            <div id="addMembersFriends" class="row st-12"></div>
             <button class="pill go" id="btnAddMembersDo">Ajouter</button>
             <button class="pill" id="btnAddMembersCancel">Annuler</button>
           </div>
           <div class="actions nb">
-            <input type="text" id="groupFilePath" class="mono" placeholder="…chemin d'un fichier pour le groupe" style="flex:1 1 200px;width:auto;min-width:0;font-size:12px">
+            <input type="text" id="groupFilePath" class="mono st-13" readonly aria-label="Fichier à envoyer au groupe" placeholder="Aucun fichier choisi — glisse-le sur la fenêtre ou choisis-le">
+            <button class="pill" id="btnGroupChooseFile">📂 Choisir un fichier</button>
             <button class="pill go" id="btnGroupFile">📎 Envoyer</button>
           </div>
-          <div id="groupVideos" class="hidden" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;padding:10px 14px;max-height:46vh;overflow:auto;flex:0 0 auto"></div>
+          <div id="groupVideos" class="hidden st-14"></div>
           <div class="chat" id="groupChatLog"></div>
+          <!-- masque.ts --><p id="groupeMasqueNote" class="hint hidden">🎭 Les groupes ne sont jamais protégés par le masque jetable.</p>
           <div class="composer"><button class="mini" id="btnGroupChatImg" title="Envoyer une image">🖼️</button><input type="text" id="groupChatInput" placeholder="Message au groupe…"><button class="send" id="btnGroupSend">Envoyer</button></div>
         </div>
       </section>
@@ -493,19 +603,19 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
   <!-- ===== Picker de partage natif (écran OU fenêtre), au clic sur 🖥️ ===== -->
   <div class="modal-wrap hidden" id="nativePickerWrap">
     <div class="modal" id="nativePickerCard">
-      <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><h2>🖥️ Partager…</h2><button class="btn sm ghost-btn" id="btnNativePickerCancel">Annuler</button></div>
-      <label class="row" style="gap:6px;margin-bottom:8px">
-        <span style="font-size:13px;opacity:.8">Fluidité</span>
-        <select id="nativePickerQuality" style="flex:1"></select>
+      <div class="row st-15"><h2>🖥️ Partager…</h2><button class="btn sm ghost-btn" id="btnNativePickerCancel">Annuler</button></div>
+      <label class="row st-16">
+        <span class="st-17">Fluidité</span>
+        <select class="st-18" id="nativePickerQuality"></select>
       </label>
-      <label class="row" style="gap:6px;margin-bottom:8px">
-        <span style="font-size:13px;opacity:.8">Résolution</span>
-        <select id="nativePickerRes" style="flex:1"></select>
+      <label class="row st-16">
+        <span class="st-17">Résolution</span>
+        <select class="st-18" id="nativePickerRes"></select>
       </label>
-      <p class="hint" style="margin:14px 0 4px">Écrans</p>
+      <p class="hint st-19">Écrans</p>
       <div id="nativePickerScreens" class="list"></div>
-      <p class="hint" style="margin:16px 0 4px">Fenêtres</p>
-      <div id="nativePickerWindows" class="list" style="max-height:38vh;overflow:auto"></div>
+      <p class="hint st-20">Fenêtres</p>
+      <div id="nativePickerWindows" class="list st-21"></div>
     </div>
   </div>
 
@@ -520,9 +630,9 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
   <!-- ===== Modale réglages (héberge aussi Mises à jour + Journal) ===== -->
   <div class="modal-wrap hidden" id="settingsWrap">
     <div class="modal" id="settingsCard">
-      <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><h2>⚙️ Réglages</h2><button class="btn sm ghost-btn" id="btnCloseSettings">Fermer</button></div>
+      <div class="row st-15"><h2>⚙️ Réglages</h2><button class="btn sm ghost-btn" id="btnCloseSettings">Fermer</button></div>
 
-      <p class="hint" style="margin:14px 0 4px">🎨 Thème visuel</p>
+      <p class="hint st-19">🎨 Thème visuel</p>
       <select id="setSkin">
         <option value="spectral">Brume spectrale — violet→cyan (défaut)</option>
         <option value="operateur">Opérateur furtif — vert signal, sobre</option>
@@ -530,42 +640,190 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
         <option value="humain">Cosy ghost — lavande, arrondi</option>
       </select>
 
-      <p class="hint" style="margin:18px 0 4px">Dossier de réception des fichiers</p>
-      <div class="row"><input type="text" id="setDir" class="mono" placeholder="(par défaut : Téléchargements)" style="flex:1;width:auto;min-width:0;font-size:12px"><button class="btn sm" id="btnSaveDir">Définir</button></div>
+      <p class="hint st-22">Dossier de réception des fichiers</p>
+      <!-- #setDir est en LECTURE SEULE : le dossier se choisit dans la boîte native (#btnSaveDir garde son id). -->
+      <div class="row"><input type="text" id="setDir" class="mono st-23" readonly aria-label="Dossier de réception" placeholder="(par défaut : Téléchargements)"><button class="btn sm" id="btnSaveDir">📂 Choisir un dossier</button><button class="btn sm" id="btnResetDir">Par défaut</button></div>
 
-      <label class="row" style="margin-top:16px;cursor:pointer;gap:8px;display:flex"><input type="checkbox" id="setOnlyFriends" style="width:auto;flex:0 0 auto"> <span style="font-size:13.5px;color:var(--text)">N'accepter que les connexions de mes amis</span></label>
+      <label class="row st-24"><input class="st-25" type="checkbox" id="setOnlyFriends"> <span class="st-26">N'accepter que les connexions de mes amis</span></label>
 
-      <p class="hint" style="margin:18px 0 4px">Vitesse de transfert (flux parallèles)</p>
+      <!-- Section Sécurité : réglages persistés côté Rust (reglages.rs). Ids lus par main.ts. -->
+      <p class="hint st-22">🛡️ Sécurité</p>
+      <label class="row st-27"><input class="st-25" type="checkbox" id="setAntiCapture"> <span class="st-26">Masquer la fenêtre des captures d'écran</span></label>
+      <p class="hint st-28">Captures, logiciels d'enregistrement et partages d'écran (Teams, Zoom, OBS, le tien) ne voient pas ghost link : sa fenêtre est absente de l'image, on voit ce qui est derrière. Ne protège pas d'une photo de l'écran ni d'un logiciel malveillant installé sur ce PC.</p>
+      <!-- Couche 6 (main.ts) : réglages persistés côté Rust (reglages.rs). -->
+      <label class="row st-27"><input class="st-25" type="checkbox" id="setCouverture"> <span class="st-26">Masquer le rythme de mes messages (trafic de couverture)</span></label>
+      <p class="hint st-28">Pendant une conversation, et 10 à 15 minutes après le dernier message, ghost link envoie un paquet de taille fixe toutes les demi-secondes dans chaque sens, vrai message ou leurre : le réseau ne voit plus combien de messages tu écris, ni leur taille, ni à quel moment. Coût : environ 2 Kio par seconde et par correspondant, dans chaque sens. Ne masque ni les images, ni les fichiers, ni la voix, ni la vidéo, ni le fait qu'une conversation a lieu.</p>
+      <label class="row st-27"><input class="st-25" type="checkbox" id="setSondesPresence"> <span class="st-26">Vérifier automatiquement qui est en ligne</span></label>
+      <p class="hint st-28">Désactivé : ghost link ne contacte tes amis que quand tu le demandes (bouton ⟳, connexion), sauf pour les groupes : il les rejoint à l'ouverture du coffre et quand leur liste de membres change, et relance chaque minute les invitations en attente. Activé : il sonde chaque ami toutes les minutes, ce qui montre en continu au réseau et aux serveurs de mise en relation qui sont tes amis.</p>
+      <label class="row st-27"><input class="st-25" type="checkbox" id="setSansRelais"> <span class="st-26">Ne plus passer par les relais (mode direct, pour utilisateurs avertis)</span></label>
+      <p class="hint st-28">Les serveurs relais ne voient plus ni ta présence, ni qui tu joins, ni les volumes échangés. En échange : ton adresse IP, y compris celle de ton réseau local, est publiée dans l'annuaire et lisible par quiconque a l'un de tes codes (ton code du moment et ton code permanent publient alors la même adresse, ce qui les relie) ; une connexion ne s'établit que si l'un des deux est joignable directement : même réseau local, box qui ouvre un port toute seule (UPnP activé), ou adresse publique portée par le PC et non filtrée. Une redirection de port réglée à la main dans la box ne suffit pas : le port change à chaque lancement. Tu ne peux plus joindre un ami resté en mode normal ; lui peut te joindre si tu es joignable directement. L'annuaire voit toujours qui cherche qui.</p>
+      <p class="hint st-28 hidden" id="sansRelaisEtat"></p>
+      <!-- Couche 7 (main.ts, ephemere.ts). -->
+      <p class="hint st-22">⏳ Messages éphémères à l'écran</p>
+      <select id="setEphemere"><option value="0">Jamais</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="3600">1 heure</option></select>
+      <p class="hint st-28">Passé ce délai, les messages (texte et images, envoyés et reçus) quittent l'écran. Chez toi seulement : ton correspondant garde les siens selon son propre réglage. Aucun historique n'est écrit sur le disque, mais ce réglage n'efface pas pour autant la mémoire de l'app.</p>
+      <!-- Couches 2 et 8 (securite.ts). -->
+      <label class="row st-32"><input class="st-25" type="checkbox" id="setAppairesSeulement" disabled> <span class="st-26">🤝 N'accepter que mes amis appairés en personne</span></label>
+      <p class="hint st-28">Un ami pas encore appairé (🤝) ne peut plus se connecter à toi : l'allumer ferme les liens ouverts avec lui, et ghost link ne l'appelle plus de lui-même dans tes groupes. L'appeler toi-même reste possible, t'appairer avec lui aussi. Demande le coffre ouvert.</p>
+      <div class="row st-29"><span class="hint st-7" id="coffreEtatReglages">Coffre : …</span><button class="btn sm hidden" id="btnCoffreReglages">🔐 Ouvrir le coffre…</button></div>
+      <!-- Couche 7 (securite.ts) : sauvegarde de secours, coffre ouvert seulement. -->
+      <div class="row st-29"><button class="btn sm hidden" id="btnSecours">🧩 Sauvegarde de secours…</button></div>
+      <!-- Couche 0 (machine.ts) : vérification de ce PC, en lecture seule. -->
+      <p class="hint st-22">💻 Ce PC (couche 0)</p>
+      <p class="hint st-28">Tes clés ne valent que ce que vaut le PC qui les porte. ghost link regarde, sans demander de droits d'administrateur et sans rien modifier, quelques réglages de Windows qui décident si tes clés peuvent fuir sur le disque : chiffrement du disque, veille prolongée, fichier d'échange, image mémoire après un écran bleu, démarrage sécurisé, puce de sécurité, pare-feu, droits de l'application, et si ton coffre existe. Il dit ce qu'il voit et où corriger ; c'est toi qui changes les réglages. Il ne voit pas tout : ni le verrouillage de ta session, ni un logiciel malveillant, ni les mises à jour de Windows. Une ligne « OK » n'est donc pas une garantie.</p>
+      <label class="row st-27"><input class="st-25" type="checkbox" id="setVerifMachine"> <span class="st-26">Vérifier ce PC à chaque démarrage</span></label>
+      <div class="row st-29"><button class="btn sm" id="btnVerifierMachine">🔎 Vérifier maintenant</button></div>
+      <div class="machine-liste" id="machineListe"></div>
+      <p class="hint st-28" id="machineSynthese"></p>
+
+      <p class="hint st-22">Vitesse de transfert (flux parallèles)</p>
       <select id="setStreams"><option value="1">Éco — 1 flux</option><option value="4" selected>Normal — 4 flux</option><option value="8">Max — 8 flux</option></select>
-      <div class="row" style="margin-top:10px"><button class="btn sm" id="btnResetGains">🔄 Réinitialiser les volumes par pair</button></div>
+      <div class="row st-29"><button class="btn sm" id="btnResetGains">🔄 Réinitialiser les volumes par pair</button></div>
 
-      <p class="hint" style="margin:18px 0 4px">Vocal — test local du micro</p>
-      <div class="row"><button class="btn sm" id="btnVoiceTest">🎙️ Tester le micro</button><span class="hint" id="voiceStatus" style="margin:0"></span></div>
-      <p class="hint" style="margin:16px 0 4px">Micro</p>
+      <p class="hint st-22">Vocal — test local du micro</p>
+      <div class="row"><button class="btn sm" id="btnVoiceTest">🎙️ Tester le micro</button><span class="hint st-7" id="voiceStatus"></span></div>
+      <p class="hint st-20">Micro</p>
       <select id="selMic"></select>
-      <p class="hint" style="margin:12px 0 4px">Haut-parleur</p>
+      <p class="hint st-30">Haut-parleur</p>
       <select id="selSpk"></select>
 
-      <p class="hint" style="margin:16px 0 4px">Vidéo — serveur STUN/TURN (vide = LAN uniquement)</p>
-      <div class="row"><input type="text" id="setIce" class="mono" placeholder="stun:stun.l.google.com:19302" style="flex:1;width:auto;min-width:0;font-size:12px"><button class="btn sm" id="btnSaveIce">Définir</button></div>
-      <p class="hint" style="margin:6px 0 0">⚠️ Un STUN expose ton IP aux membres. Vide = vidéo en réseau local seulement.</p>
+      <label class="row st-32"><input class="st-25" type="checkbox" id="setWebrtc"> <span class="st-26">📹 Vidéo WebRTC (caméra) — non post-quantique</span></label>
+      <p class="hint st-28">Coupée par défaut. La caméra, et le partage d'écran si tu décoches le partage natif, passent par WebRTC : chiffrement DTLS de Chromium, <b>pas post-quantique</b>, et connexion directe qui <b>expose ton IP</b> aux membres de l'appel.</p>
+      <p class="hint st-20">Vidéo WebRTC — serveur STUN/TURN (vide = réseau local seul)</p>
+      <div class="row"><input type="text" id="setIce" class="mono st-23" placeholder="vide = aucun serveur contacté"><button class="btn sm" id="btnSaveIce">Définir</button></div>
+      <p class="hint st-31">⚠️ Un STUN voit ton IP, et les membres aussi. Vide = vidéo WebRTC en réseau local seulement.</p>
 
-      <label class="row" style="margin-top:14px;cursor:pointer;gap:8px;display:flex"><input type="checkbox" id="setNativeVideo" style="width:auto;flex:0 0 auto"> <span style="font-size:13.5px;color:var(--text)">🧪 Partage d'écran natif (expérimental)</span></label>
-      <p class="hint" style="margin:4px 0 0">Capture + encodage H.264 matériel intégrés, envoyés sur le canal chiffré habituel : <b>sans WebRTC ni STUN — ton IP n'est jamais exposée</b>. Au clic sur 🖥️, un choix <b>écran ou fenêtre</b> s'ouvre. Sans aperçu local ; qualité auto-adaptée au réseau. La caméra reste en WebRTC.</p>
-      <label class="row" style="margin-top:14px;cursor:pointer;gap:8px;display:flex"><input type="checkbox" id="setSound" style="width:auto;flex:0 0 auto"> <span style="font-size:13.5px;color:var(--text)">🔔 Son de notification</span></label>
-      <p class="hint" style="margin:4px 0 0">Un bip discret sur un message, une demande d'ami ou un appel entrant. Aucun son avant ton premier clic dans la fenêtre (règle du navigateur), et jamais plus d'un bip toutes les 2 s par type.</p>
+      <label class="row st-32"><input class="st-25" type="checkbox" id="setNativeVideo"> <span class="st-26">🖥️ Partage d'écran natif (recommandé)</span></label>
+      <p class="hint st-28">Capture + encodage H.264 matériel intégrés, envoyés sur le canal chiffré habituel : <b>sans WebRTC, aucun serveur STUN contacté</b>. Comme pour le reste de ghost link, un membre joint en direct voit ton adresse IP. Au clic sur 🖥️, un choix <b>écran ou fenêtre</b> s'ouvre. Sans aperçu local ; qualité auto-adaptée au réseau. La caméra reste en WebRTC.</p>
+      <label class="row st-32"><input class="st-25" type="checkbox" id="setSound"> <span class="st-26">🔔 Son de notification</span></label>
+      <p class="hint st-28">Un bip discret sur un message, une demande d'ami ou un appel entrant. Aucun son avant ton premier clic dans la fenêtre (règle du navigateur), et jamais plus d'un bip toutes les 2 s par type.</p>
 
-      <div style="margin-top:18px;border-top:1px solid var(--hair);padding-top:14px">
-        <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><h2 class="sub-h">⬆️ Mises à jour</h2><button class="btn sm ghost-btn" id="btnCheckUpdate">Vérifier</button></div>
-        <p class="hint" id="updateStatus" style="margin:8px 0 0">Version actuelle : <span id="appVer">…</span></p>
-        <div id="updateBox" class="hidden" style="margin-top:10px"><button class="btn" id="btnInstallUpdate">⬇️ Installer la mise à jour</button><div class="bar" style="margin-top:8px"><i id="updateBar"></i></div></div>
+      <div class="st-33">
+        <div class="row st-15"><h2 class="sub-h">⬆️ Mises à jour</h2><button class="btn sm ghost-btn" id="btnCheckUpdate">Vérifier</button></div>
+        <p class="hint st-34" id="updateStatus">Version actuelle : <span id="appVer">…</span></p>
+        <div id="updateBox" class="hidden st-29"><button class="btn" id="btnInstallUpdate">⬇️ Installer la mise à jour</button><div class="bar st-3"><i id="updateBar"></i></div></div>
       </div>
 
-      <div style="margin-top:18px;border-top:1px solid var(--hair);padding-top:14px">
+      <div class="st-33">
         <h2 class="sub-h">📜 Journal</h2>
         <div id="log" class="log"></div>
       </div>
     </div>
+  </div>
+</div>
+<!-- ===== Coffre (couches 2 et 8, securite.ts) : après la modale des réglages pour passer devant elle ===== -->
+<div class="modal-wrap hidden" id="coffreWrap" role="dialog" aria-modal="true" aria-labelledby="coffreTitre">
+  <div class="modal">
+    <div class="row st-15"><h2 id="coffreTitre">🔐 Coffre</h2><button class="btn sm ghost-btn" id="btnCoffrePlusTard">Plus tard</button></div>
+    <p class="exp st-4" id="coffreExplication"></p>
+    <div id="coffreSaisie">
+      <input type="password" id="coffrePhrase" autocomplete="off" spellcheck="false" placeholder="Phrase de passe">
+      <input type="password" id="coffrePhrase2" class="hidden" autocomplete="off" spellcheck="false" placeholder="Confirme la phrase de passe">
+      <button class="btn" id="btnCoffreValider">Ouvrir</button>
+    </div>
+    <p class="coffre-erreur hidden" id="coffreErreur"></p>
+    <div class="row st-29"><button class="btn sm ghost-btn hidden" id="btnCoffreDeCote">Phrase perdue ou coffre illisible : le mettre de côté…</button></div>
+    <div class="row st-29"><button class="btn sm ghost-btn hidden" id="btnSecoursRestaurer">🧩 Restaurer ma sauvegarde de secours…</button></div>
+  </div>
+</div>
+
+<!-- ===== Sauvegarde de secours (couche 7, securite.ts) ===== -->
+<div class="modal-wrap hidden" id="secoursWrap" role="dialog" aria-modal="true" aria-labelledby="secoursTitre">
+  <div class="modal modal-haute">
+    <div class="row st-15"><h2 id="secoursTitre">🧩 Sauvegarde de secours</h2><button class="btn sm ghost-btn" id="btnSecoursFermer">Fermer</button></div>
+    <div id="secoursEtape1">
+      <p class="exp st-4">Ta sauvegarde tient en trois parts à recopier à la main, sur papier, et à ranger dans trois endroits différents. Deux parts, n'importe lesquelles, suffisent à retrouver ton identité (même code ami, même empreinte) sur un autre PC, après une phrase perdue ou une puce TPM réinitialisée. Une part seule ne révèle rien. Ne les photographie pas et ne les tape nulle part ailleurs.</p>
+      <p class="exp st-4">Tes amis et tes groupes sont dans un fichier à part, que ghost link tient à jour : <span class="mono">carnet-secours-….bin</span>, dans <span class="mono">%LOCALAPPDATA%\ghost-link</span>. Il ne s'ouvre qu'avec deux parts. Sur ce PC, il est déjà en place ; pour les retrouver sur un autre, copie-le de temps en temps sur une clé USB.</p>
+      <input type="password" id="secoursPhrase" autocomplete="off" spellcheck="false" placeholder="Ta phrase de passe (pour confirmer que c'est toi)">
+      <button class="btn" id="btnSecoursCreer">Afficher mes 3 parts</button>
+    </div>
+    <div id="secoursEtape2" class="hidden">
+      <p class="hint st-22">Part 1 sur 3</p><div class="code-appairage secours-part" id="secoursPart1"></div>
+      <p class="hint st-22">Part 2 sur 3</p><div class="code-appairage secours-part" id="secoursPart2"></div>
+      <p class="hint st-22">Part 3 sur 3</p><div class="code-appairage secours-part" id="secoursPart3"></div>
+      <p class="hint st-28"><span id="secoursCaptures"></span> Les parts ne sont gardées nulle part. Refaire une sauvegarde plus tard redonne les trois mêmes parts.</p>
+      <button class="btn" id="btnSecoursRecopie">J'ai recopié les 3 parts</button>
+    </div>
+    <div id="secoursEtape3" class="hidden">
+      <p class="exp st-4">Vérifions ta copie : tape ces trois groupes de 4 caractères en lisant ton papier.</p>
+      <div class="secours-verif"><span class="hint" id="secoursQuestion1"></span><input type="text" id="secoursVerif1" class="mono st-23" autocomplete="off" spellcheck="false" maxlength="9"></div>
+      <div class="secours-verif"><span class="hint" id="secoursQuestion2"></span><input type="text" id="secoursVerif2" class="mono st-23" autocomplete="off" spellcheck="false" maxlength="9"></div>
+      <div class="secours-verif"><span class="hint" id="secoursQuestion3"></span><input type="text" id="secoursVerif3" class="mono st-23" autocomplete="off" spellcheck="false" maxlength="9"></div>
+      <div class="row st-29"><button class="btn" id="btnSecoursVerifier">Vérifier</button><button class="btn sm ghost-btn" id="btnSecoursRevoir">Revoir les parts</button></div>
+    </div>
+    <p class="coffre-erreur hidden" id="secoursErreur"></p>
+  </div>
+</div>
+
+<!-- ===== Restauration d'une sauvegarde de secours (couche 7, securite.ts) ===== -->
+<div class="modal-wrap hidden" id="restaurationWrap" role="dialog" aria-modal="true" aria-labelledby="restaurationTitre">
+  <div class="modal modal-haute">
+    <div class="row st-15"><h2 id="restaurationTitre">🧩 Restaurer ma sauvegarde</h2><button class="btn sm ghost-btn" id="btnRestaurationFermer">Annuler</button></div>
+    <p class="exp st-4">Tape deux de tes trois parts, n'importe lesquelles, puis choisis une nouvelle phrase de passe. Ton coffre actuel et ton fichier d'identité sont mis de côté (copiés, rien n'est effacé), puis ghost link redémarre avec ton identité : même code ami, même empreinte. Tes amis et tes groupes reviennent si le fichier <span class="mono">carnet-secours-….bin</span> de cette identité est dans <span class="mono">%LOCALAPPDATA%\ghost-link</span> : c'est déjà le cas sur ton PC d'origine, copie-le d'abord sur un PC neuf. Les appairages en personne sont à refaire.</p>
+    <textarea id="restaurationPartA" class="mono" rows="3" autocomplete="off" spellcheck="false" placeholder="Une première part (29 groupes de 4 caractères)"></textarea>
+    <textarea id="restaurationPartB" class="mono" rows="3" autocomplete="off" spellcheck="false" placeholder="Une deuxième part"></textarea>
+    <input type="password" id="restaurationPhrase" autocomplete="off" spellcheck="false" placeholder="Nouvelle phrase de passe">
+    <input type="password" id="restaurationPhrase2" autocomplete="off" spellcheck="false" placeholder="Confirme la nouvelle phrase de passe">
+    <div class="row st-29"><button class="btn" id="btnRestaurer">Restaurer et redémarrer</button></div>
+    <p class="coffre-erreur hidden" id="restaurationErreur"></p>
+  </div>
+</div>
+
+<!-- ===== Appairage en personne (couche 8, securite.ts) ===== -->
+<div class="modal-wrap hidden" id="appairageWrap" role="dialog" aria-modal="true" aria-labelledby="appairageTitre">
+  <div class="modal">
+    <div class="row st-15"><h2 id="appairageTitre">🤝 Appairer</h2><button class="btn sm ghost-btn" id="btnAppairageFermer">Fermer</button></div>
+    <p class="exp st-4">Ensemble, en personne (pas au téléphone : une voix s'imite) : l'un affiche un code, l'autre le tape dans son ghost link. Vos clés post-quantiques sont alors liées par un secret que le réseau n'a jamais vu : plus personne ne peut se faire passer pour l'un de vous, même en contrôlant la connexion.</p>
+    <p class="hint st-22">Option 1 — tu affiches un code, ton ami le tape</p>
+    <button class="btn sm" id="btnAppairageAfficher">Afficher un code</button>
+    <div id="appairageCodeBox" class="box hidden"><div class="code-appairage" id="appairageCode"></div><p class="hint st-3" id="appairageReste"></p></div>
+    <p class="hint st-22">Option 2 — ton ami affiche un code, tu le tapes</p>
+    <div class="row"><input type="text" id="appairageSaisie" class="mono st-23" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-… (56 caractères)"><button class="btn sm" id="btnAppairageSaisir">Appairer</button></div>
+    <p class="hint st-3" id="appairageStatut"></p>
+  </div>
+</div>
+
+<!-- ===== Masque jetable (couche 5, masque.ts) ===== -->
+<div class="modal-wrap hidden" id="masqueWrap" role="dialog" aria-modal="true" aria-labelledby="masqueTitre">
+  <div class="modal modal-haute">
+    <div class="row st-15"><h2 id="masqueTitre">🎭 Masque jetable</h2><button class="btn sm ghost-btn" id="btnMasqueFermer">Fermer</button></div>
+    <p class="hint st-4" id="masqueEtat"></p>
+    <p class="coffre-erreur hidden" id="masqueAvertTpm"></p>
+    <div class="box hidden" id="masqueCreerBox">
+      <label class="row st-16"><span class="st-17">Taille de ta moitié</span>
+        <select class="st-18" id="masqueTaille">
+          <option value="524288">512 Kio (environ 1 700 messages)</option>
+          <option value="4194304" selected>4 Mio (environ 13 600 messages)</option>
+          <option value="33554432">32 Mio (environ 109 000 messages)</option>
+        </select></label>
+      <p class="hint" id="masqueSource"></p>
+      <div class="hidden" id="masqueSystemeSeulRow">
+        <label class="row st-27"><input class="st-25" type="checkbox" id="masqueSystemeSeul"> <span class="st-26">Continuer avec le générateur du système seul (masque calculatoire)</span></label>
+      </div>
+      <div class="row"><select class="st-18" id="masqueSupport" aria-label="Clé USB"></select><button class="btn sm" id="btnMasqueSupports" title="Actualiser la liste des clés USB">↻</button></div>
+      <button class="btn sm" id="btnMasqueCreer">Créer ma moitié sur la clé</button>
+    </div>
+    <div class="box hidden" id="masqueCodeBox">
+      <div class="code-appairage secours-part" id="masqueCode"></div>
+      <p class="hint" id="masqueCodeAide"></p>
+      <button class="btn sm" id="btnMasqueCodeVu">J'ai fini</button>
+    </div>
+    <div class="box hidden" id="masqueImporterBox">
+      <div class="drop" id="masqueDepot">Glisse ici le fichier .glmasque de la clé USB</div>
+      <p class="hint"><span class="mono" id="masqueFichier"></span></p>
+      <input type="text" class="mono" id="masqueCodeSaisie" aria-label="Code de transfert" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+      <label class="row st-27"><input class="st-25" type="checkbox" id="masqueEffacerSource" checked> <span class="st-26">Effacer le fichier de la clé après l'import</span></label>
+      <button class="btn sm" id="btnMasqueImporter">Importer</button>
+    </div>
+    <div class="box hidden" id="masqueReglagesBox">
+      <div id="masqueExigerRow">
+        <label class="row st-27"><input class="st-25" type="checkbox" id="masqueExiger"> <span class="st-26">Exiger le masque pour le texte avec cet ami</span></label>
+        <p class="hint" id="masqueReste"></p>
+      </div>
+      <button class="btn sm ghost-btn" id="btnMasqueSupprimer">Supprimer le masque</button>
+    </div>
+    <p class="hint" id="masqueLimites"></p>
+    <p class="coffre-erreur hidden" id="masqueStatut"></p>
   </div>
 </div>
 <script type="module" src="./js/main.js"></script>

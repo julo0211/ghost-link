@@ -1,0 +1,5 @@
+# Deux protections de Windows contre une mémoire corrompue : appels indirects contrôlés (CFG), adresses de retour vérifiées par
+# le processeur (CET). Voir docs/securite/dependances-v1.md ; `l_exe_porte_les_protections_de_windows` vérifie le résultat.
+# Une variable RUSTFLAGS remplace cette liste, et cargo lancé d'ailleurs que src-tauri ne la lit pas : `build.rs` le dit.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=checks", "-C", "link-arg=/CETCOMPAT"]

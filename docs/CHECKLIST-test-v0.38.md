@@ -1,7 +1,7 @@
 # Checklist de test ghost link v0.38.x (avec des amis)
 
 > Lot issu de l'audit du 2026-09-22 (`../../AUDIT-2026-09-22.md`). Tout est **compilé + testé
-> unitairement** (67 tests) et quatre constats ont été reproduits puis corrigés sur banc
+> unitairement** et quatre constats ont été reproduits puis corrigés sur banc
 > (`../../experiences-audit-2026-09-22/`) — mais **rien n'a encore tourné entre deux vraies
 > instances**. À faire AVANT `.\scripts\release.ps1`.
 >

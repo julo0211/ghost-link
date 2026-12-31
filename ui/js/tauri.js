@@ -6,7 +6,8 @@
 export function invoke(...[cmd, args]) {
     return window.__TAURI__.core.invoke(cmd, args);
 }
-/** Écoute un événement Rust. Le payload est typé selon l'événement. */
+/** Écoute un événement Rust. Le payload est typé selon l'événement. La promesse est tenue une fois
+ *  l'écouteur enregistré : ce que Rust émet avant se perd. */
 export function listen(event, handler) {
-    void window.__TAURI__.event.listen(event, handler);
+    return window.__TAURI__.event.listen(event, handler);
 }

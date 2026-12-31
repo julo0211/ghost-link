@@ -10,14 +10,14 @@ use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use iroh::endpoint::Connection;
+use crate::datagramme_audio::{self, Recu, CALL_PING, OPUS_FRAME, SCREEN_TAG, VOICE_TAG};
+use crate::tunnel::Lien;
 use tauri::{AppHandle, Emitter};
 
-/// Opus fonctionne à 48 kHz mono, trame de 20 ms = 960 échantillons.
-const OPUS_FRAME: usize = 960;
-const VOICE_TAG: u8 = 1; // premier octet d'un datagramme = type « voix »
-const SCREEN_TAG: u8 = 2; // premier octet d'un datagramme = « son d'écran » (process-loopback)
-const CALL_PING: u8 = 3; // balise « je suis dans l'appel » (indépendante de la parole)
+/// Couche 1 : Opus en débit CONSTANT. Débit de la voix, en bits par seconde.
+const DEBIT_VOIX: i32 = 32_000;
+/// Débit du son d'écran (musique, vidéo), en bits par seconde.
+const DEBIT_ECRAN: i32 = 64_000;
 /// Seuil de crête au-dessus duquel une trame voix compte comme « parle ».
 const SPEAK_PEAK: f32 = 0.02;
 
@@ -303,28 +303,57 @@ fn open_output_stream(
     Err(last)
 }
 
+/// Met un encodeur Opus en débit CONSTANT (couche 1). En VBR (le défaut d'Opus), la taille de
+/// chaque trame de 20 ms suit le contenu : silence, voyelles et consonnes se distinguent sur le
+/// réseau même chiffrés (mesuré : 10 tailles de 57 à 156 octets pour 5 signaux). En CBR, chaque
+/// trame fait exactement `debit × 20 ms / 8` octets. La DTX (trames sautées dans les silences)
+/// reste coupée, c'est le défaut d'Opus. Garde : `l1_opus_voix_et_son_d_ecran_en_debit_constant`.
+fn debit_constant(mut enc: audiopus::coder::Encoder, debit: i32) -> anyhow::Result<audiopus::coder::Encoder> {
+    enc.set_vbr(false).map_err(|e| anyhow::anyhow!("Opus : débit constant refusé : {e:?}"))?;
+    enc.set_bitrate(audiopus::Bitrate::BitsPerSecond(debit))
+        .map_err(|e| anyhow::anyhow!("Opus : débit de {debit} b/s refusé : {e:?}"))?;
+    Ok(enc)
+}
+
 fn new_encoder() -> anyhow::Result<audiopus::coder::Encoder> {
-    audiopus::coder::Encoder::new(
+    let enc = audiopus::coder::Encoder::new(
         audiopus::SampleRate::Hz48000,
         audiopus::Channels::Mono,
         audiopus::Application::Voip,
     )
-    .map_err(|e| anyhow::anyhow!("init encodeur Opus: {e:?}"))
+    .map_err(|e| anyhow::anyhow!("init encodeur Opus: {e:?}"))?;
+    debit_constant(enc, DEBIT_VOIX)
+}
+
+/// Encode la trame micro en datagramme `VOICE_TAG ‖ Opus` dans `paquet` ; rend sa longueur.
+///
+/// Couche 6 : en sourdine, ce qui part est du SILENCE encodé, pas rien du tout. Au débit constant
+/// (couche 1), ce paquet a la taille et le rythme d'un paquet de voix : la ligne ne dit plus à quel
+/// moment le micro est coupé ni rouvert. Le son capté ne quitte pas la machine : la trame est
+/// remise à zéro AVANT l'encodeur. Celui qui reçoit décode du silence, donc n'allume pas « parle ».
+fn paquet_voix(enc: &audiopus::coder::Encoder, trame: &mut [f32], muet: bool, paquet: &mut [u8]) -> Option<usize> {
+    if muet {
+        trame.fill(0.0);
+    }
+    let trame48 = resample_block(trame, OPUS_FRAME);
+    let n = enc.encode_float(&trame48, &mut paquet[1..]).ok()?;
+    paquet[0] = VOICE_TAG;
+    Some(1 + n)
 }
 
 fn new_decoder() -> anyhow::Result<audiopus::coder::Decoder> {
-    audiopus::coder::Decoder::new(audiopus::SampleRate::Hz48000, audiopus::Channels::Mono)
-        .map_err(|e| anyhow::anyhow!("init décodeur Opus: {e:?}"))
+    datagramme_audio::decodeur().map_err(|e| anyhow::anyhow!("init décodeur Opus: {e:?}"))
 }
 
 /// Encodeur pour le SON D'ÉCRAN : profil « Audio » (musique/vidéo), pas « Voip ».
 fn new_screen_encoder() -> anyhow::Result<audiopus::coder::Encoder> {
-    audiopus::coder::Encoder::new(
+    let enc = audiopus::coder::Encoder::new(
         audiopus::SampleRate::Hz48000,
         audiopus::Channels::Mono,
         audiopus::Application::Audio,
     )
-    .map_err(|e| anyhow::anyhow!("init encodeur Opus (écran): {e:?}"))
+    .map_err(|e| anyhow::anyhow!("init encodeur Opus (écran): {e:?}"))?;
+    debit_constant(enc, DEBIT_ECRAN)
 }
 
 /// État partagé du test vocal : contient le drapeau d'arrêt de la boucle en cours (s'il y en a une).
@@ -483,7 +512,7 @@ impl Call {
     pub fn start(
         &self,
         app: AppHandle,
-        conn: Connection,
+        conn: Lien,
         rt: tokio::runtime::Handle,
         cfg: AudioCfg,
     ) -> anyhow::Result<()> {
@@ -517,11 +546,21 @@ impl Call {
     }
 }
 
+#[cfg(test)]
+impl Call {
+    /// Un appel en cours, sans carte son ni connexion, et le drapeau qui ferme son micro.
+    pub(crate) fn en_cours_de_test() -> (Self, Arc<AtomicBool>) {
+        let (appel, arret) = (Self::default(), Arc::new(AtomicBool::new(false)));
+        *appel.flag.lock().unwrap() = Some(arret.clone());
+        (appel, arret)
+    }
+}
+
 /// Capture le micro, ré-échantillonne vers 48 kHz, encode en Opus, envoie chaque trame en datagramme.
 /// Joue aussi `out_buf` (rempli par la réception). Renvoie le taux d'échantillonnage de SORTIE.
 fn start_capture_send(
     app: AppHandle,
-    conn: Connection,
+    conn: Lien,
     stop: Arc<AtomicBool>,
     out_buf: Arc<Mutex<VecDeque<f32>>>,
     cfg: AudioCfg,
@@ -592,13 +631,9 @@ fn start_capture_send(
                         false
                     };
                     if got {
-                        if !muted.load(Ordering::SeqCst) {
-                            let frame48 = resample_block(&framebuf, OPUS_FRAME);
-                            if let Ok(n) = encoder.encode_float(&frame48, &mut packet[1..]) {
-                                packet[0] = VOICE_TAG;
-                                let _ = conn
-                                    .send_datagram(bytes::Bytes::copy_from_slice(&packet[..1 + n]));
-                            }
+                        // En sourdine : du silence encodé part quand même (`paquet_voix`).
+                        if let Some(n) = paquet_voix(&encoder, &mut framebuf, muted.load(Ordering::SeqCst), &mut packet) {
+                            let _ = conn.send_datagram(&packet[..n]);
                         }
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(3));
@@ -622,7 +657,7 @@ fn start_capture_send(
 /// Lit les datagrammes voix, les décode (Opus 48 kHz), ré-échantillonne vers `out_rate`,
 /// et pousse dans `out_buf` pour lecture.
 async fn receive_voice(
-    conn: Connection,
+    conn: Lien,
     stop: Arc<AtomicBool>,
     out_buf: Arc<Mutex<VecDeque<f32>>>,
     out_rate: u32,
@@ -644,24 +679,23 @@ async fn receive_voice(
             res = conn.read_datagram() => {
                 match res {
                     Ok(dg) => {
-                        if dg.len() > 1 && dg[0] == VOICE_TAG {
-                            if let Ok(samples) = decoder.decode_float(Some(&dg[1..]), &mut decoded[..], false) {
-                                let play = resample_block(&decoded[..samples], out_frame);
-                                if let Ok(mut q) = out_buf.lock() {
-                                    for &s in play.iter() {
-                                        q.push_back(s);
-                                    }
-                                    // Résorption active de la latence : au-delà de ~240 ms
-                                    // (dérive d'horloge / rafale après gigue), jeter une trame
-                                    // de 20 ms au lieu d'attendre le plafond de 1 s.
-                                    if q.len() > out_frame * 12 {
-                                        for _ in 0..out_frame {
-                                            q.pop_front();
-                                        }
-                                    }
-                                    while q.len() > out_cap {
+                        // Pas de décodeur d'écran : l'appel à deux n'a que des voix.
+                        if let Some(Recu::Son { pcm, .. }) = datagramme_audio::lire(&dg, &mut decoder, None, &mut decoded) {
+                            let play = resample_block(pcm, out_frame);
+                            if let Ok(mut q) = out_buf.lock() {
+                                for &s in play.iter() {
+                                    q.push_back(s);
+                                }
+                                // Résorption active de la latence : au-delà de ~240 ms
+                                // (dérive d'horloge / rafale après gigue), jeter une trame
+                                // de 20 ms au lieu d'attendre le plafond de 1 s.
+                                if q.len() > out_frame * 12 {
+                                    for _ in 0..out_frame {
                                         q.pop_front();
                                     }
+                                }
+                                while q.len() > out_cap {
+                                    q.pop_front();
                                 }
                             }
                         }
@@ -681,9 +715,20 @@ async fn receive_voice(
 /// Tampons de mixage par pair : code → (gain, échantillons en attente).
 type Peers = Arc<Mutex<HashMap<String, (f32, VecDeque<f32>)>>>;
 
-/// Connexions VIVANTES d'un appel de groupe : (code du pair, connexion). Partagées entre la
+/// Connexions VIVANTES d'un appel de groupe : (code du pair, connexion, jeton). Partagées entre la
 /// boucle de capture (qui diffuse à toutes) et `sync_peers` (arrivants, reconnexions).
-type Links = Arc<Mutex<Vec<(String, Connection)>>>;
+///
+/// Le jeton, neuf à chaque rattachement, est la vie de la tâche de réception : elle s'arrête dès que
+/// le sien n'est plus dans la liste (exclusion, reconnexion, appel suivant). Un pair exclu puis
+/// réadmis sur la MÊME connexion repart ainsi avec une seule tâche, pas deux qui se partageraient
+/// ses datagrammes.
+type Links = Arc<Mutex<Vec<(String, Lien, u64)>>>;
+
+static JETON_LIEN: AtomicU64 = AtomicU64::new(1);
+
+fn nouveau_jeton() -> u64 {
+    JETON_LIEN.fetch_add(1, Ordering::SeqCst)
+}
 
 /// Ce qu'il faut pour rattacher un pair à l'appel EN COURS (cf. `sync_peers`).
 #[derive(Clone)]
@@ -719,7 +764,7 @@ impl GroupCall {
     pub fn start(
         &self,
         app: AppHandle,
-        conns: Vec<(String, Connection)>,
+        conns: Vec<(String, Lien)>,
         rt: tokio::runtime::Handle,
         cfg: AudioCfg,
     ) -> anyhow::Result<()> {
@@ -740,7 +785,8 @@ impl GroupCall {
         let stop = Arc::new(AtomicBool::new(false));
         let peers = self.peers.clone();
         let act = self.act.clone();
-        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = conns.clone();
+        let rattaches: Vec<(String, Lien, u64)> = conns.into_iter().map(|(p, c)| (p, c, nouveau_jeton())).collect();
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = rattaches.clone();
         // Capture micro → diffusion à tous + sortie mixée. Renvoie le taux de sortie.
         let out_rate = start_group_capture_mix(
             app.clone(),
@@ -754,7 +800,7 @@ impl GroupCall {
         // Une tâche de réception par pair → décodage → tampon du pair (mixé à la lecture).
         // Chacune ne nettoie l'état d'un pair en sortant QUE si `my_gen` est toujours
         // l'appel courant (cf. l'incrément en tête de fonction).
-        for (peer, conn) in conns {
+        for (peer, conn, jeton) in rattaches {
             rt.spawn(receive_group_voice(
                 conn,
                 stop.clone(),
@@ -765,6 +811,7 @@ impl GroupCall {
                 self.gen.clone(),
                 my_gen,
                 self.links.clone(),
+                jeton,
             ));
         }
         // Émetteur d'activité : pousse ~10 Hz à l'UI qui est en appel et qui parle.
@@ -779,7 +826,7 @@ impl GroupCall {
     /// connexion de ceux qui se sont reconnectés (nouvelle `stable_id`). Renvoie le nombre de
     /// pairs (re)rattachés. Sans appel en cours : ne fait rien. Best-effort par nature : ça
     /// AJOUTE des destinataires, ça ne conditionne jamais rien (leçon n° 1 de CLAUDE.md).
-    pub fn sync_peers(&self, conns: Vec<(String, Connection)>) -> usize {
+    pub fn sync_peers(&self, conns: Vec<(String, Lien)>) -> usize {
         let Some(s) = self.session.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return 0;
         };
@@ -790,19 +837,21 @@ impl GroupCall {
         for (peer, conn) in conns {
             let a_brancher = {
                 let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
-                match l.iter_mut().find(|(p, _)| *p == peer) {
-                    Some((_, c)) if c.stable_id() == conn.stable_id() => false,
-                    Some((_, c)) => {
-                        *c = conn.clone(); // reconnecté : l'ancienne connexion est morte
-                        true
+                match l.iter_mut().find(|(p, _, _)| *p == peer) {
+                    Some((_, c, _)) if c.stable_id() == conn.stable_id() => None,
+                    Some((_, c, j)) => {
+                        // Reconnecté : l'ancienne connexion est morte, sa tâche s'arrête (jeton).
+                        (*c, *j) = (conn.clone(), nouveau_jeton());
+                        Some(*j)
                     }
                     None => {
-                        l.push((peer.clone(), conn.clone()));
-                        true
+                        let j = nouveau_jeton();
+                        l.push((peer.clone(), conn.clone(), j));
+                        Some(j)
                     }
                 }
             };
-            if a_brancher {
+            if let Some(jeton) = a_brancher {
                 s.rt.spawn(receive_group_voice(
                     conn,
                     s.stop.clone(),
@@ -813,6 +862,7 @@ impl GroupCall {
                     self.gen.clone(),
                     s.my_gen,
                     self.links.clone(),
+                    jeton,
                 ));
                 n += 1;
             }
@@ -837,6 +887,28 @@ impl GroupCall {
     }
     pub fn set_mute(&self, on: bool) {
         self.muted.store(on, Ordering::SeqCst);
+    }
+    /// Retire `pair` de l'appel EN COURS (son groupe l'a exclu) : plus rien ne lui est diffusé, sa
+    /// tâche de réception s'arrête et rien de ce qu'il envoie n'atteint plus le mixeur ni les
+    /// indicateurs « en appel / parle ». Sa connexion reste ouverte. Le rattacher de nouveau est
+    /// l'affaire de `sync_peers`, que main.rs n'appelle qu'avec les pairs non exclus.
+    pub fn retirer(&self, pair: iroh::EndpointId) {
+        let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let codes: Vec<String> = l.iter().filter(|x| x.1.remote_id() == pair).map(|x| x.0.clone()).collect();
+        l.retain(|x| x.1.remote_id() != pair);
+        // Sous le verrou des liens, comme la tâche de réception : une trame qu'elle aurait déjà lue
+        // ne peut pas recréer le tampon après ce nettoyage.
+        if let Ok(mut m) = self.peers.lock() {
+            for code in &codes {
+                m.remove(code);
+                m.remove(&screen_mix_key(code));
+            }
+        }
+        if let Ok(mut a) = self.act.lock() {
+            for code in &codes {
+                a.remove(code);
+            }
+        }
     }
     pub fn stop(&self) {
         if let Some(f) = self.flag.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1005,23 +1077,24 @@ fn start_group_capture_mix(
                         false
                     };
                     if got {
-                        if !muted.load(Ordering::SeqCst) {
+                        let muet = muted.load(Ordering::SeqCst);
+                        if !muet {
                             // Indicateur « je parle » : crête du micro (mais pas si muet —
-                            // je ne transmets rien, donc je ne « parle » pas pour les autres).
+                            // seul du silence part, donc je ne « parle » pas pour les autres).
                             let peak = framebuf.iter().fold(0f32, |m, &s| m.max(s.abs()));
                             if peak > SPEAK_PEAK {
                                 if let Ok(mut a) = act.lock() {
                                     a.entry("me".to_string()).or_default().last_voice = Some(Instant::now());
                                 }
                             }
-                            let frame48 = resample_block(&framebuf, OPUS_FRAME);
-                            if let Ok(n) = encoder.encode_float(&frame48, &mut packet[1..]) {
-                                packet[0] = VOICE_TAG;
-                                let dg = bytes::Bytes::copy_from_slice(&packet[..1 + n]);
-                                if let Ok(l) = links.lock() {
-                                    for (_, c) in l.iter() {
-                                        let _ = c.send_datagram(dg.clone());
-                                    }
+                        }
+                        // En sourdine : du silence encodé part quand même (`paquet_voix`).
+                        if let Some(n) = paquet_voix(&encoder, &mut framebuf, muet, &mut packet) {
+                            // Scellé par lien : chaque pair a ses clés de datagrammes.
+                            let dg = &packet[..n];
+                            if let Ok(l) = links.lock() {
+                                for (_, c, _) in l.iter() {
+                                    let _ = c.send_datagram(dg);
                                 }
                             }
                         }
@@ -1033,10 +1106,10 @@ fn start_group_capture_mix(
                     // muet ou en underrun comme présent).
                     if last_ping.elapsed() >= std::time::Duration::from_secs(1) {
                         last_ping = Instant::now();
-                        let dg = bytes::Bytes::copy_from_slice(&[CALL_PING]);
+                        let dg: &[u8] = &[CALL_PING];
                         if let Ok(l) = links.lock() {
-                            for (_, c) in l.iter() {
-                                let _ = c.send_datagram(dg.clone());
+                            for (_, c, _) in l.iter() {
+                                let _ = c.send_datagram(dg);
                             }
                         }
                     }
@@ -1061,7 +1134,7 @@ fn start_group_capture_mix(
 /// mélanger dans un seul corromprait l'état interne d'Opus.
 #[allow(clippy::too_many_arguments)]
 async fn receive_group_voice(
-    conn: Connection,
+    conn: Lien,
     stop: Arc<AtomicBool>,
     peers: Peers,
     peer: String,
@@ -1070,8 +1143,9 @@ async fn receive_group_voice(
     gen: Arc<AtomicU64>,
     my_gen: u64,
     links: Links,
+    jeton: u64,
 ) {
-    let my_conn = conn.stable_id();
+    let rattachee = |l: &[(String, Lien, u64)]| l.iter().any(|x| x.2 == jeton);
     let mut voice_dec = match new_decoder() {
         Ok(d) => d,
         Err(_) => return,
@@ -1096,26 +1170,33 @@ async fn receive_group_voice(
             res = conn.read_datagram() => {
                 match res {
                     Ok(dg) => {
-                        if dg.len() == 1 && dg[0] == CALL_PING {
+                        // Sous le verrou des liens : retirée (exclusion, reconnexion, appel suivant),
+                        // la tâche ne pousse plus rien, pas même une trame déjà lue.
+                        let l = links.lock().unwrap_or_else(|e| e.into_inner());
+                        if !rattachee(&l) {
+                            break;
+                        }
+                        match datagramme_audio::lire(&dg, &mut voice_dec, Some(&mut screen_dec), &mut decoded) {
+                            None => {}
                             // Balise de présence : ce pair est dans l'appel (même muet).
-                            if let Ok(mut a) = act.lock() {
-                                a.entry(peer.clone()).or_default().last_ping = Some(Instant::now());
+                            Some(Recu::Balise) => {
+                                if let Ok(mut a) = act.lock() {
+                                    a.entry(peer.clone()).or_default().last_ping = Some(Instant::now());
+                                }
                             }
-                        } else if dg.len() > 1 && (dg[0] == VOICE_TAG || dg[0] == SCREEN_TAG) {
-                            let dec = if dg[0] == SCREEN_TAG { &mut screen_dec } else { &mut voice_dec };
-                            if let Ok(samples) = dec.decode_float(Some(&dg[1..]), &mut decoded[..], false) {
+                            Some(Recu::Son { ecran, pcm }) => {
                                 // Indicateur « parle » : seulement la VOIX du pair (pas
                                 // son son d'écran), au-dessus du seuil de crête.
-                                if dg[0] == VOICE_TAG {
-                                    let peak = decoded[..samples].iter().fold(0f32, |m, &s| m.max(s.abs()));
+                                if !ecran {
+                                    let peak = pcm.iter().fold(0f32, |m, &s| m.max(s.abs()));
                                     if peak > SPEAK_PEAK {
                                         if let Ok(mut a) = act.lock() {
                                             a.entry(peer.clone()).or_default().last_voice = Some(Instant::now());
                                         }
                                     }
                                 }
-                                let play = resample_block(&decoded[..samples], out_frame);
-                                let key = if dg[0] == SCREEN_TAG { &skey } else { &peer };
+                                let play = resample_block(pcm, out_frame);
+                                let key = if ecran { &skey } else { &peer };
                                 if let Ok(mut m) = peers.lock() {
                                     let e = m.entry(key.clone()).or_insert((1.0, VecDeque::new()));
                                     for &s in play.iter() {
@@ -1136,20 +1217,25 @@ async fn receive_group_voice(
                                 }
                             }
                         }
+                        drop(l);
                     }
                     Err(_) => break,
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if !rattachee(&links.lock().unwrap_or_else(|e| e.into_inner())) {
+                    break;
+                }
+            }
         }
     }
     // Nettoyage final UNIQUEMENT si l'appel courant est toujours le nôtre : une tâche
     // d'un appel précédent (qui peut survivre ~200 ms) ne doit pas supprimer l'entrée
     // d'un pair commun tout juste recréée par le nouvel appel (gain remis à 1.0, tampon
     // jeté). Même garde que emit_voice_activity.
-    // ET seulement si notre connexion est encore CELLE de ce pair : après une reconnexion
-    // (sync_peers), l'ancienne tâche sort quand l'ancienne connexion meurt — elle ne doit
-    // pas effacer le gain et le tampon que la nouvelle tâche est en train d'utiliser.
+    // ET seulement si notre rattachement (jeton) est encore dans la liste : après une reconnexion
+    // (sync_peers), l'ancienne tâche sort — elle ne doit pas effacer le gain et le tampon que la
+    // nouvelle tâche est en train d'utiliser ; après une exclusion, `retirer` a déjà nettoyé.
     // Génération testée AVANT de toucher à `links` : un nouvel appel réutilise la même liste
     // et, très souvent, la même connexion (même stable_id).
     let encore_la_notre = gen.load(Ordering::SeqCst) == my_gen
@@ -1157,7 +1243,7 @@ async fn receive_group_voice(
             .lock()
             .map(|mut l| {
                 let avant = l.len();
-                l.retain(|(p, c)| !(*p == peer && c.stable_id() == my_conn));
+                l.retain(|x| x.2 != jeton);
                 l.len() != avant
             })
             .unwrap_or(false);
@@ -1220,14 +1306,14 @@ pub struct ScreenAudio {
     flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// Destinataires, mis à jour à chaud par `sync_targets` (même défaut que l'appel de
     /// groupe : figés au démarrage, un membre arrivé ensuite n'entendait pas le partage).
-    targets: Arc<Mutex<Vec<Connection>>>,
+    targets: Arc<Mutex<Vec<Lien>>>,
 }
 
 impl ScreenAudio {
     /// Démarre (ou redémarre) la capture vers les connexions données. `pid = None` →
     /// TOUT le son système sauf nous (écran plein). `pid = Some(p)` → uniquement le son
     /// de ce process (partage d'UNE fenêtre : on ne diffuse que le son de cette appli).
-    pub fn start(&self, conns: Vec<Connection>, pid: Option<u32>) -> anyhow::Result<()> {
+    pub fn start(&self, conns: Vec<Lien>, pid: Option<u32>) -> anyhow::Result<()> {
         self.stop();
         *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = conns;
         let f = start_screen_capture(self.targets.clone(), pid)?;
@@ -1236,10 +1322,15 @@ impl ScreenAudio {
     }
     /// Remplace les destinataires d'une capture EN COURS (arrivants, reconnexions). Sans
     /// capture en cours : ne fait rien (ne jamais démarrer un partage de son d'ici).
-    pub fn sync_targets(&self, conns: Vec<Connection>) {
+    pub fn sync_targets(&self, conns: Vec<Lien>) {
         if self.flag.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = conns;
         }
+    }
+    /// Ne diffuse plus le son d'écran à `pair` (exclu de l'appel en cours). Sans capture en cours :
+    /// rien à faire. Le rattacher est l'affaire de `sync_targets`, appelé sans les exclus.
+    pub fn retirer(&self, pair: iroh::EndpointId) {
+        self.targets.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.remote_id() != pair);
     }
     /// Coupe la capture en cours (s'il y en a une).
     pub fn stop(&self) {
@@ -1261,7 +1352,7 @@ const SILENCE_HANG_FRAMES: u32 = 25; // 500 ms : couvre les silences courts dans
 /// découpe en trames de 20 ms, encode en Opus et diffuse en SCREEN_TAG. La capture
 /// WASAPI (COM) tourne sur SON propre thread dans `sysaudio`.
 #[cfg(windows)]
-fn start_screen_capture(targets: Arc<Mutex<Vec<Connection>>>, pid: Option<u32>) -> anyhow::Result<Arc<AtomicBool>> {
+fn start_screen_capture(targets: Arc<Mutex<Vec<Lien>>>, pid: Option<u32>) -> anyhow::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
@@ -1328,10 +1419,10 @@ fn start_screen_capture(targets: Arc<Mutex<Vec<Connection>>>, pid: Option<u32>) 
                 }
                 if let Ok(n) = encoder.encode_float(&framebuf, &mut packet[1..]) {
                     packet[0] = SCREEN_TAG;
-                    let dg = bytes::Bytes::copy_from_slice(&packet[..1 + n]);
+                    let dg = &packet[..1 + n];
                     if let Ok(t) = targets.lock() {
                         for c in t.iter() {
-                            let _ = c.send_datagram(dg.clone());
+                            let _ = c.send_datagram(dg);
                         }
                     }
                 }
@@ -1361,7 +1452,7 @@ fn start_screen_capture(targets: Arc<Mutex<Vec<Connection>>>, pid: Option<u32>) 
 /// Hors Windows, la capture « process loopback » n'existe pas : échec propre (l'UI le
 /// signale, l'app ne compile pas moins).
 #[cfg(not(windows))]
-fn start_screen_capture(_targets: Arc<Mutex<Vec<Connection>>>, _pid: Option<u32>) -> anyhow::Result<Arc<AtomicBool>> {
+fn start_screen_capture(_targets: Arc<Mutex<Vec<Lien>>>, _pid: Option<u32>) -> anyhow::Result<Arc<AtomicBool>> {
     Err(anyhow::anyhow!(
         "capture du son système non disponible sur cette plateforme"
     ))
@@ -1369,8 +1460,130 @@ fn start_screen_capture(_targets: Arc<Mutex<Vec<Connection>>>, _pid: Option<u32>
 
 #[cfg(test)]
 mod tests {
+    /// Taille de chaque trame de 20 ms en débit constant : débit × 20 ms / 8 bits.
+    const OCTETS_TRAME_VOIX: usize = super::DEBIT_VOIX as usize * 20 / 8000; // 80
+    const OCTETS_TRAME_ECRAN: usize = super::DEBIT_ECRAN as usize * 20 / 8000; // 160
     use super::*;
     use std::time::Duration;
+
+    /// Signaux de 20 ms aussi différents que possible : silence numérique, sinus faible et fort,
+    /// bruit, impulsions. En VBR, chacun donnerait une taille de trame différente.
+    fn signaux_varies() -> Vec<Vec<f32>> {
+        let sinus = |amp: f32, f: f32| (0..OPUS_FRAME).map(|i| amp * (i as f32 * f * std::f32::consts::TAU / 48_000.0).sin()).collect();
+        let mut graine = 0x2545_f491_u32;
+        let bruit = (0..OPUS_FRAME)
+            .map(|_| {
+                graine ^= graine << 13;
+                graine ^= graine >> 17;
+                graine ^= graine << 5;
+                (graine as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let impulsions = (0..OPUS_FRAME).map(|i| if i % 97 == 0 { 0.9 } else { 0.0 }).collect();
+        vec![vec![0.0; OPUS_FRAME], sinus(0.01, 220.0), sinus(0.8, 1_000.0), bruit, impulsions]
+    }
+
+    /// Un datagramme audio : l'étiquette et ces octets d'Opus.
+    fn datagramme(enc: &audiopus::coder::Encoder, etiquette: u8, signal: &[f32]) -> Vec<u8> {
+        let mut paquet = [0u8; 4000];
+        let n = enc.encode_float(signal, &mut paquet[..]).unwrap();
+        [&[etiquette][..], &paquet[..n]].concat()
+    }
+
+    /// Ce que les deux tâches de réception tirent d'un datagramme : la voix, le son d'écran (en groupe
+    /// seulement), la balise ; rien d'une étiquette inconnue, d'un paquet vide ou d'une balise qui n'en est pas une.
+    #[test]
+    fn c9_lecture_d_un_datagramme_audio() {
+        let (voix, ecran) = (new_encoder().unwrap(), new_screen_encoder().unwrap());
+        let (mut dv, mut de) = (new_decoder().unwrap(), new_decoder().unwrap());
+        let mut pcm = vec![0f32; OPUS_FRAME];
+        let mut lu = |dg: &[u8], groupe: bool| match datagramme_audio::lire(dg, &mut dv, groupe.then_some(&mut de), &mut pcm) {
+            None => "rien".to_string(),
+            Some(Recu::Balise) => "balise".into(),
+            Some(Recu::Son { ecran, pcm }) => format!("{} {}", if ecran { "écran" } else { "voix" }, pcm.len()),
+        };
+        for signal in signaux_varies() {
+            let (v, e) = (datagramme(&voix, VOICE_TAG, &signal), datagramme(&ecran, SCREEN_TAG, &signal));
+            assert_eq!([lu(&v, true), lu(&v, false), lu(&e, true), lu(&e, false)], ["voix 960", "voix 960", "écran 960", "rien"]);
+        }
+        assert_eq!([lu(&[CALL_PING], true), lu(&[CALL_PING], false)], ["balise", "balise"]);
+        for dg in [&[][..], &[VOICE_TAG], &[SCREEN_TAG], &[CALL_PING, 0], &[0, 1, 2], &[4, 1, 2], &[255]] {
+            assert_eq!([lu(dg, true), lu(dg, false)], ["rien", "rien"], "{dg:?}");
+        }
+    }
+
+    /// Datagrammes d'un pair hostile pendant un appel, lus par le code et les décodeurs de la réception : de
+    /// vraies trames de nos deux encodeurs, abîmées, et un paquet pour chacun des 256 en-têtes d'Opus (modes,
+    /// durées, stéréo, plusieurs trames), dont nos encodeurs n'écrivent que quelques-uns.
+    #[test]
+    fn c9_fuzz_datagrammes_audio() {
+        let suite = |dgs: &[Vec<u8>]| dgs.iter().flat_map(|d| [&(d.len() as u16).to_be_bytes()[..], d].concat()).collect::<Vec<u8>>();
+        let (voix, ecran) = (new_encoder().unwrap(), new_screen_encoder().unwrap());
+        let mut graines: Vec<Vec<u8>> =
+            signaux_varies().iter().map(|s| suite(&[datagramme(&voix, VOICE_TAG, s), datagramme(&ecran, SCREEN_TAG, s), vec![CALL_PING]])).collect();
+        let mut a = crate::fuzz::Alea::new(0x72_65_73_01);
+        for entetes in (0..=255u8).collect::<Vec<_>>().chunks(4) {
+            let paquets: Vec<Vec<u8>> = entetes.iter().map(|&e| [VOICE_TAG, e].into_iter().chain((0..60).map(|_| a.suivant() as u8)).collect()).collect();
+            graines.push(suite(&paquets));
+        }
+        crate::lecteurs::campagne("audio", 0x72_65_73_01, &graines, 40_000, &[1, 2, 1275, 1276]);
+    }
+
+    /// Couche 1 (et 6) : en VBR, la taille de chaque trame de 20 ms suit le contenu (silence,
+    /// voyelles, consonnes) et se lit sur le réseau même chiffrée. En CBR, toutes les trames de
+    /// la voix, et toutes celles du son d'écran, ont la même taille, quel que soit le signal.
+    #[test]
+    fn l1_opus_voix_et_son_d_ecran_en_debit_constant() {
+        for (nom, enc, attendu) in [
+            ("voix", new_encoder().unwrap(), OCTETS_TRAME_VOIX),
+            ("écran", new_screen_encoder().unwrap(), OCTETS_TRAME_ECRAN),
+        ] {
+            let mut tailles = std::collections::BTreeSet::new();
+            // Deux passages : l'encodeur a un état, ses premières trames ne doivent pas déroger.
+            for _ in 0..2 {
+                for signal in signaux_varies() {
+                    let mut paquet = [0u8; 4000];
+                    tailles.insert(enc.encode_float(&signal, &mut paquet).unwrap());
+                }
+            }
+            assert_eq!(tailles.into_iter().collect::<Vec<_>>(), [attendu], "tailles des trames ({nom})");
+        }
+    }
+
+    /// Couche 6 : en sourdine, le micro n'envoie pas « rien » mais du silence encodé, de la taille
+    /// exacte d'un paquet de voix, et rien du son capté ne part. Hors sourdine, le son passe.
+    #[test]
+    fn p8_la_sourdine_envoie_du_silence_de_la_taille_de_la_voix() {
+        let fort = || signaux_varies().remove(2); // sinus à 0,8 : très au-dessus du seuil « parle »
+        for muet in [false, true] {
+            let (enc, mut dec) = (new_encoder().unwrap(), new_decoder().unwrap());
+            let mut cretes = Vec::new();
+            for _ in 0..6 {
+                let (mut trame, mut paquet, mut pcm) = (fort(), [0u8; 4000], vec![0f32; OPUS_FRAME]);
+                let n = paquet_voix(&enc, &mut trame, muet, &mut paquet).expect("paquet");
+                assert_eq!((paquet[0], n), (VOICE_TAG, 1 + OCTETS_TRAME_VOIX), "même datagramme, muet ou non (muet = {muet})");
+                let lus = dec.decode_float(Some(&paquet[1..n]), &mut pcm[..], false).unwrap();
+                cretes.push(pcm[..lus].iter().fold(0f32, |m, &s| m.max(s.abs())));
+            }
+            if muet {
+                assert!(cretes.iter().all(|&c| c < SPEAK_PEAK), "du son a fui en sourdine : {cretes:?}");
+            } else {
+                assert!(cretes.iter().skip(1).all(|&c| c > 0.2), "le son ne passe plus hors sourdine : {cretes:?}");
+            }
+        }
+        // La sourdine prise en cours de parole : la trame captée est effacée avant l'encodeur, et
+        // dès la trame suivante celui qui écoute n'entend plus rien.
+        let (enc, mut dec) = (new_encoder().unwrap(), new_decoder().unwrap());
+        let mut cretes = Vec::new();
+        for i in 0..8 {
+            let (mut trame, mut paquet, mut pcm) = (fort(), [0u8; 4000], vec![0f32; OPUS_FRAME]);
+            let n = paquet_voix(&enc, &mut trame, i >= 4, &mut paquet).unwrap();
+            assert_eq!(trame.iter().all(|&s| s == 0.0), i >= 4, "trame {i}");
+            let lus = dec.decode_float(Some(&paquet[1..n]), &mut pcm[..], false).unwrap();
+            cretes.push(pcm[..lus].iter().fold(0f32, |m, &s| m.max(s.abs())));
+        }
+        assert!(cretes[5..].iter().all(|&c| c < SPEAK_PEAK), "après la mise en sourdine : {cretes:?}");
+    }
 
     const ALPN_TEST: &[u8] = b"ghost-link/test-audio/0";
 
@@ -1378,14 +1591,14 @@ mod tests {
         iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
             .alpns(vec![ALPN_TEST.to_vec()])
+            .crypto_provider(crate::net::fournisseur_tls())
             .bind()
             .await
             .unwrap()
     }
-    async fn relier(de: &iroh::Endpoint, vers: &iroh::Endpoint) -> (Connection, Connection) {
-        let composer = async { de.connect(vers.addr(), ALPN_TEST).await.unwrap() };
-        let accepter = async { vers.accept().await.unwrap().await.unwrap() };
-        tokio::join!(composer, accepter)
+    /// Tunnel anonyme réel (les appels ne voient plus que des `Lien`).
+    async fn relier(de: &iroh::Endpoint, vers: &iroh::Endpoint) -> (Lien, Lien) {
+        crate::tunnel::lien::relier_anonyme(de, vers, ALPN_TEST).await
     }
     /// Simule un appel EN COURS sans ouvrir de périphérique audio (ce que fait start()).
     fn appel_en_cours(call: &GroupCall) -> Arc<AtomicBool> {
@@ -1435,6 +1648,78 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         a.close().await;
         b.close().await;
+    }
+
+    /// Échantillons en attente dans le mixeur pour `code` (`None` : pas d'entrée).
+    fn tampon(call: &GroupCall, code: &str) -> Option<usize> {
+        call.peers.lock().unwrap().get(code).map(|e| e.1.len())
+    }
+
+    /// Le pair au bout de `lien` parle (une trame de voix) jusqu'à ce que le tampon de `code`
+    /// grossisse, 2 s au plus. Vrai : sa voix est arrivée au mixeur.
+    async fn parler_jusqu_a_etre_entendu(call: &GroupCall, lien: &Lien, code: &str) -> bool {
+        let enc = new_encoder().unwrap();
+        let avant = tampon(call, code).unwrap_or(0);
+        for _ in 0..40 {
+            let (mut trame, mut paquet) = (vec![0.3f32; OPUS_FRAME], [0u8; 4000]);
+            let n = paquet_voix(&enc, &mut trame, false, &mut paquet).unwrap();
+            let _ = lien.send_datagram(&paquet[..n]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if tampon(call, code).unwrap_or(0) > avant {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Audit 2026-11 : exclure un membre pendant l'appel ne le retirait de rien. Il entendait encore
+    /// les honnêtes (voix, son d'écran) et ils l'entendaient. Main.rs (`group_call_exclude`) fait ce
+    /// que fait ce test : la liste, puis `retirer` sur l'appel et le son d'écran. Vraies connexions.
+    #[tokio::test]
+    async fn po_c_un_exclu_quitte_l_appel_en_cours_et_peut_y_revenir() {
+        let (nous, b, c) = (ep_local().await, ep_local().await, ep_local().await);
+        let (call, sa, exclus) = (GroupCall::default(), ScreenAudio::default(), crate::net::Exclus::default());
+        let stop = appel_en_cours(&call);
+        *sa.flag.lock().unwrap() = Some(Arc::new(AtomicBool::new(false))); // capture simulée en cours
+        let ((vers_b, chez_b), (vers_c, chez_c)) = (relier(&nous, &b).await, relier(&nous, &c).await);
+        let membres = || vec![("B".to_string(), vers_b.clone()), ("C".to_string(), vers_c.clone())];
+        // Ce que fait group_call_sync.
+        let synchroniser = || {
+            let conns = exclus.filtrer(membres());
+            sa.sync_targets(conns.iter().map(|(_, c)| c.clone()).collect());
+            call.sync_peers(conns)
+        };
+        let destinataires = || call.links.lock().unwrap().iter().map(|l| l.0.clone()).collect::<Vec<_>>();
+        let ecoutent_l_ecran = || sa.targets.lock().unwrap().iter().map(|c| c.remote_id()).collect::<Vec<_>>();
+        assert_eq!(synchroniser(), 2);
+        assert!(parler_jusqu_a_etre_entendu(&call, &chez_b, "B").await && parler_jusqu_a_etre_entendu(&call, &chez_c, "C").await);
+
+        // B est exclu.
+        exclus.regler(b.id(), true);
+        call.retirer(b.id());
+        sa.retirer(b.id());
+        assert_eq!(destinataires(), ["C"], "la voix part encore vers l'exclu");
+        assert_eq!(ecoutent_l_ecran(), [c.id()], "le son d'écran part encore vers l'exclu");
+        assert!(!parler_jusqu_a_etre_entendu(&call, &chez_b, "B").await, "la voix de l'exclu arrive encore au mixeur");
+        assert_eq!(tampon(&call, "B"), None, "son tampon doit être libéré");
+        assert!(parler_jusqu_a_etre_entendu(&call, &chez_c, "C").await, "les autres ne sont pas touchés");
+        // Leçon n° 11 : la synchronisation suivante (`ghost-mesh-up`) ne le rattache pas.
+        assert_eq!(synchroniser(), 0);
+        assert_eq!(destinataires(), ["C"]);
+        assert_eq!(ecoutent_l_ecran(), [c.id()]);
+        assert!(vers_b.close_reason().is_none(), "la connexion du maillage reste ouverte");
+
+        // Réinvité : rattaché par la synchronisation suivante, de nouveau entendu.
+        exclus.regler(b.id(), false);
+        assert_eq!(synchroniser(), 1);
+        assert_eq!(destinataires(), ["C", "B"]);
+        assert_eq!(ecoutent_l_ecran(), [b.id(), c.id()]);
+        assert!(parler_jusqu_a_etre_entendu(&call, &chez_b, "B").await, "réadmis, il doit être entendu");
+
+        stop.store(true, Ordering::SeqCst);
+        for ep in [nous, b, c] {
+            ep.close().await;
+        }
     }
 
     #[test]

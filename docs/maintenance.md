@@ -8,7 +8,9 @@ Document destiné au mainteneur du projet (pas aux utilisateurs).
   Windows) : sans le linker MSVC, aucun `cargo build` ne passe. Par exemple
   `winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`.
 - [Rust](https://rustup.rs) (stable, cible `x86_64-pc-windows-msvc`)
-- CLI Tauri 2 : `cargo install tauri-cli --version "^2"`
+- CLI Tauri 2 : `cargo install tauri-cli --version "~2.11" --locked`. Même mineure que le crate
+  `tauri` : celui-ci reste en 2.11.x tant que `tauri-plugin-updater` est gelé en 2.10.1 (voir le
+  commentaire dans `src-tauri/Cargo.toml`).
 - [Node.js](https://nodejs.org) LTS (compilation du TypeScript, tests de l'interface, manifeste de mise à jour)
 - [GitHub CLI `gh`](https://cli.github.com), **authentifié** : `gh auth login` (scope `repo`, protocole
   ssh). Seulement installé, il laisse `scripts/release.ps1` échouer à sa TOUTE dernière étape, après un
@@ -22,6 +24,11 @@ cd ghost-link-rust
 npm run build     # ui/src → ui/js : Tauri ne le fait PAS, sans lui l'appli sert l'ancien JavaScript
 cargo tauri dev
 ```
+
+En build de développement seulement, la variable `GHOSTLINK_PROFIL_DEV=<dossier>` range les données de
+l'application (identité, coffre, réglages) sous ce dossier : de quoi lancer une instance jetable sans
+toucher à la tienne. Les fichiers reçus vont toujours dans Téléchargements, sauf si tu choisis un autre
+dossier.
 
 Avant de committer, les trois, dans cet ordre :
 
@@ -121,6 +128,27 @@ Les apps installées détectent la nouvelle version, téléchargent depuis la re
 signature**, installent et redémarrent. (Sur GitHub, `latest.json` et l'installeur sont des *assets*
 de release, pas des fichiers commités.)
 
+### Avant chaque version : les avis de sécurité
+
+`cargo audit` ne lit que la base RustSec. En décembre 2026, aucun des avis récents d'iroh, de noq, de lopdf
+ni de frodo-kem n'y était, et il ne rattache plus Opus (`vendor/audiopus_sys`) à son origine. À relire à la
+main, onglet « Security » de chaque dépôt :
+
+- réseau : `n0-computer/iroh`, `n0-computer/noq`, et `quinn-rs/quinn` dont noq est dérivé ;
+- fichiers et images : `zip-rs/zip2`, `J-F-Liu/lopdf`, `image-rs/image`, `etemesi254/zune-image` ;
+- cryptographie : `RustCrypto/KEMs`, `RustCrypto/signatures`, `dalek-cryptography/curve25519-dalek` ;
+- son et interface : `xiph/opus`, `tauri-apps/tauri`, `tauri-apps/plugins-workspace`.
+
+Seule la dernière version mineure d'iroh reçoit des correctifs : rester en arrière, c'est rester exposé.
+
+### Avant chaque version : la garde des dépendances
+
+`cargo test --locked` (depuis `src-tauri`) avant de construire : la garde `garde_dependances.rs` y vérifie la
+provenance, le fork d'Opus (seul, rattaché, d'empreinte fixée, réellement lié) et l'inventaire du code natif. Puis
+`cargo check --offline --bins` dans `src-tauri/fuzz` : `cargo test` ne compile pas les cibles de fuzzing. Ce que
+la garde vérifie exactement, et comment recalculer l'empreinte du fork après une mise à jour voulue :
+`docs/securite/dependances-v1.md`.
+
 ## Pousser le code
 
 ```powershell
@@ -144,21 +172,48 @@ Identité de commit neutre par défaut (pseudo + email `noreply`).
      `C:\ProgramData\Package Cache\{204d0387-6d9a-48cf-bb7d-93d49ec0141c}\winsdksetup.exe`).
      `winget repair` ne sait pas le faire.
 
+- **L'application se ferme d'un coup, seulement sur un PC** (observateur d'événements : code `0xc0000409`, celui de
+  tout arrêt immédiat, un `abort` de Rust compris) : un logiciel qui s'injecte dans les autres (surimpression de jeu,
+  antivirus) peut ne pas supporter les protections de `src-tauri/.cargo/config.toml` (`docs/securite/dependances-v1.md`).
+  Pour le savoir : retirer ce fichier le temps d'un `cargo tauri build --debug` (`build.rs` refuse, sans lui, une version à
+  publier), et essayer cette version sur ce PC.
+
 ## Structure
 
 ```
 ghost-link-rust/
-├─ ui/index.html                ← interface (onglets Transfert / Amis / Identité, réglages)
+├─ ui/
+│  ├─ index.html                ← toute l'interface (vues, réglages, fenêtres, CSS)
+│  ├─ src/                      ← TypeScript
+│  └─ js/                       ← JavaScript compilé, committé (npm run build)
 ├─ tests-ui/                    ← tests de l'interface (npm test)
 ├─ docs/
 │  ├─ maintenance.md            ← ce fichier
-│  └─ plan-chat-vocal.md        ← plan du futur chat vocal
+│  ├─ CHECKLIST-test-*.md       ← listes de contrôle à la main
+│  ├─ securite/                 ← ce que chaque protection fait et ne fait pas
+│  ├─ superpowers/              ← specs et plans
+│  └─ plan-*.md                 ← anciens plans (chat vocal, groupes)
 ├─ scripts/
 │  ├─ build-signed.ps1          ← build signé (demande le mot de passe)
+│  ├─ release.ps1               ← publication en une commande
 │  ├─ make-latest-json.mjs      ← génère le manifeste de mise à jour
 │  └─ setup-github.ps1          ← init git + push (SSH)
 └─ src-tauri/
-   ├─ Cargo.toml · build.rs · tauri.conf.json · capabilities/
-   ├─ icons/
-   └─ src/ main.rs · net.rs     ← app Tauri + cœur réseau iroh
+   ├─ Cargo.toml · build.rs · tauri.conf.json · deny.toml · capabilities/ · icons/
+   ├─ vendor/audiopus_sys/      ← fork : libopus compilée depuis les sources
+   ├─ fuzz/                     ← cibles libFuzzer (crate à part)
+   ├─ tests/fixtures/
+   └─ src/
+      ├─ main.rs                ← app Tauri : commandes, démarrage
+      ├─ net.rs                 ← cœur réseau iroh (sessions, groupes, fichiers)
+      ├─ crypto/                ← noyau crypto : coffre, identité, KEM, signatures, TPM, secours
+      ├─ tunnel/                ← second tunnel : poignée de main, ratchet, cellules, appairage
+      ├─ masque/                ← masque jetable du chat à deux
+      ├─ audio.rs · video.rs · sysaudio.rs ← voix, partage d'écran natif, son du système
+      ├─ meta.rs · zip_neutre.rs ← nettoyage des métadonnées avant envoi
+      ├─ reencodage.rs · surface.rs ← images réécrites, marque « venu d'Internet »
+      ├─ webview.rs · plantage.rs · fermeture.rs ← traces sur le disque, plantages, fermeture
+      ├─ reglages.rs · machine.rs ← réglages de sécurité, vérification du PC
+      ├─ selecteur.rs · profil.rs ← boîte de choix de fichier, dossiers de données
+      └─ fuzz.rs · *_fuzz.rs · garde_*.rs · dossier_de_test.rs ← tests seulement
 ```

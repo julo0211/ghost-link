@@ -4,35 +4,51 @@
 
 [package]
 name = "ghost-link"
-version = "0.38.4"
+version = "0.39.0"
 edition = "2021"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# Borné à la 2.11 par choix : la 2.13 change le focus, le glisser-déposer, la fin de session et ajoute
+# des commandes à `core:default`. Sa montée est un lot à part, après la 0.39.
+tauri = { version = "~2.11.6", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-# iroh évolue vite — 0.98 est la dernière stable au moment d'écrire ce squelette
-# (l'API suit l'exemple officiel echo.rs). Au besoin : `cargo add iroh`.
-iroh = "0.98"
+# iroh 1.7 (v0.39) : interopérabilité du TRANSPORT avec la 0.98 (0.38.x) vérifiée sur le banc
+# mixte `experiences-migration-iroh-1.6`, en direct, par relais et par code, dans les deux sens.
+# Au-dessus, le tunnel du lot (ALPN `/1`) ne laisse en commun avec la 0.38 que la présence.
+# La 1.7.0 (sortie après le design, qui visait la 1.6) corrige l'authentification côté serveur
+# d'une connexion 0-RTT reprise (`authenticated()` au lieu de `zrtt_accepted`).
+iroh = "1.7"
+# Fournisseur TLS explicite (net::fournisseur_tls) : groupes d'échange de clés figés, sans
+# aws-lc. iroh ne réexporte pas rustls, alors que `Builder::crypto_provider` en prend un.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+# Couche 1 (post-quantique) : échange de clés hybride X25519MLKEM768 de noq, le QUIC d'iroh,
+# sur RustCrypto `ml-kem` (pur Rust, pas d'aws-lc). Même version et mêmes features que ce
+# qu'iroh 1.7 active déjà par sa feature par défaut `tls-ring-ml-kem` : rien de neuf dans
+# Cargo.lock. Sert aussi à lire le groupe négocié (`noq::crypto::rustls::HandshakeData`), d'où
+# l'alignement exact sur la version d'iroh (garde : tests `t1_quic_`).
+noq = { version = "=1.7.0", default-features = false, features = ["rustls", "ring-ml-kem"] }
 dirs = "6"
 sha2 = "0.10"
 fs2 = "0.4"
-tauri-plugin-updater = "2"
+# Gelé par décision (design v0.39 §4 : l'updater n'est pas touché). Ce gel n'empêche pas une montée
+# de tauri : l'updater 2.10.1 demande tauri ^2.10 et tauri-plugin ^2.5 (résolu avec tauri 2.13.1,
+# essai à blanc du 2026-12-18).
+tauri-plugin-updater = "=2.10.1"
 cpal = "0.15"
 audiopus = "0.2"
 bytes = "1"
 # Nettoyage des métadonnées avant envoi (meta.rs) : PDF (Info/XMP) et documents
-# ZIP (docx/xlsx/pptx/odt — docProps, meta.xml). lopdf ≤ 0.34 : les versions
-# récentes exigent sha2 0.11, en conflit avec le sha2 0.11.0-rc.5 épinglé par iroh.
-lopdf = "0.34"
+# ZIP (docx/xlsx/pptx/odt — docProps, meta.xml).
+lopdf = "0.48"
 # deflate-flate2-zlib-rs et non la méta-feature "deflate" : celle-ci embarque aussi
 # zopfli (+bumpalo), inutile pour écrire quelques petites entrées XML de remplacement.
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 base64 = "0.22.1"
 # Déjà tirée par tauri-plugin-updater : on l'utilise en direct pour lire le « trusted comment »
 # EXACTEMENT comme le vérificateur (voir signed_file_name).
@@ -40,10 +56,73 @@ minisign-verify = "0.2"
 # Effacement des copies de la clé d'identité en RAM (net.rs). Crate minuscule, sans
 # dépendance transitive : aucun risque de conflit avec le sha2 épinglé par iroh.
 zeroize = "1"
+# Couche 9 (reencodage.rs) : toute image affichée par la WebView est d'abord décodée par des
+# décodeurs Rust (png, zune-jpeg, gif, image-webp) puis ré-encodée : les décodeurs C/C++ de
+# Chromium (libwebp : CVE-2023-4863, exploitée) ne voient jamais d'octets venus d'ailleurs.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Noyau crypto des couches 2 à 8 (`src/crypto/`) : des crates RustCrypto
+# (ml-kem, ml-dsa, slh-dsa, frodo-kem, hkdf, hmac, chacha20poly1305), les dalek (x25519, ed25519 :
+# mêmes versions qu'iroh) et classic-mceliece-rust (Rust pur, `#![forbid(unsafe_code)]`). Une seule
+# primitive y est écrite à la main, le partage en trois parts (`crypto/shamir.rs`). Versions
+# exactes : une montée de version de la crypto se décide, elle ne se subit pas. Garde : tests `p4_`.
+ml-kem = { version = "=0.3.7", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["zeroize", "rand_core"] }
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"] }
+# 0.2.0 : `decapsulate` ne rend plus le message déchiffré (GHSA-gfxp-hqjc-m8x2) et les clés sont
+# vraiment effacées à la fin. Mêmes octets que la 0.1.0 (garde : empreinte de référence, kem.rs).
+frodo-kem = { version = "=0.2.0", default-features = false, features = ["frodo1344shake"] }
+classic-mceliece-rust = { version = "=3.1.0", default-features = false, features = ["mceliece6688128", "alloc", "zeroize"] }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize", "static_secrets", "precomputed-tables"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize", "fast"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+# Couche 5 (masque jetable) : sceau Poly1305 à clé unique, par message.
+poly1305 = { version = "=0.9.1", default-features = false, features = ["zeroize"] }
+hkdf = "=0.13.0"
+# Coffre (couche 7 minimale) : clé dérivée de la phrase de passe. Sans password-hash (format PHC inutile ici).
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+# `zeroize` : l'état d'un hachage en cours porte des secrets (clé HMAC, graines) ; il est effacé à la
+# fin. `shake` n'est listée que pour activer l'option chez ml-kem, ml-dsa, slh-dsa et frodo-kem, qui
+# ne la transmettent pas. classic-mceliece-rust hache avec sha3 0.10, dont l'option `zeroize` existe
+# mais n'est PAS activée : mesurée, elle laisse davantage de copies du secret partagé dans la pile
+# (1 → 2 après encapsulation, 1 → 3 après décapsulation). Voir le lavage de pile de `kem::mceliece`.
+sha2-011 = { package = "sha2", version = "0.11", features = ["zeroize"] }
+sha3 = { version = "0.12", features = ["zeroize"] }
+shake = { version = "0.1", features = ["zeroize"] }
+subtle = "2.6"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+# classic-mceliece-rust 3.1 attend un générateur rand 0.8 (rand_core 0.6) : adaptateur dans `crypto/alea.rs`.
+rand_core-06 = { package = "rand_core", version = "0.6" }
+
+[dev-dependencies]
+# Tests de reencodage.rs : fabriquer un APNG (image 0.25 ne sait que le lire).
+png = "0.18"
+# Horloge simulée des tests de cadence (couche 6) : une fonction de tokio, aucune crate de plus.
+tokio = { version = "1", features = ["test-util"] }
+
+# Bornes de résolution seulement, dans une table de cible jamais vraie : ces deux crates ne sont ni
+# compilées en plus ni signalées comme dépendances inutilisées, mais le lockfile les respecte.
+# tauri 2.11 accepte toute version 2.x de tauri-macros (dépendance de tauri) et de tauri-codegen
+# (dépendance de tauri-build) ; leur 2.8 ne compile pas avec lui (`Error::UnexpectedMenuKind`
+# n'existe qu'en 2.13). Borner une seule des deux ne suffit pas : `cargo update` monte l'autre.
+# À relever avec la borne de tauri. Garde : test `t19_les_macros_de_tauri_sont_bornees_avec_tauri`.
+[target.'cfg(any())'.build-dependencies]
+tauri-macros = { version = "~2.6.3", default-features = false }
+tauri-codegen = { version = "~2.6.3", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Tests seulement, le binaire livré n'en a pas besoin (resolver 2 : pas d'unification avec `cargo build`).
+# Threading : test de pile de la poignée de main. ProcessStatus : ce que Windows dit d'une page de
+# secret, présente ou non, verrouillée ou non (`crypto/memoire.rs`).
+windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_System_ProcessStatus"] }
 
 # Chiffrement de la clé d'identité au repos (DPAPI) — Windows uniquement.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+# TBS (couche 7) : sceller le facteur du coffre par la puce TPM. WER : exclure le tas des rapports de plantage. FileSystem : copies nettoyées supprimées par Windows.
+# Registry (couche 0) : lire, en lecture seule, les réglages de Windows que vérifie `machine.rs`.
+# Memory : les secrets vivent dans des pages verrouillées, hors du fichier d'échange (`crypto/memoire.rs`).
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_TpmBaseServices", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Memory"] }
 # Capture « process loopback » du son système en EXCLUANT notre propre processus
 # (anti-écho parfait pour le partage d'écran) — WASAPI, Windows 10 2004+.
 windows-core = "0.58"
@@ -70,6 +149,9 @@ windows = { version = "0.58", features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",
+    # Sélecteur de fichier natif (selecteur.rs : IFileOpenDialog).
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 # La conversion BGRA→NV12 (video.rs) est une boucle par pixel : à opt-level 0 elle
@@ -85,3 +167,8 @@ opt-level = 1
 # était le seul changement capable d'affecter tout le binaire (interop Media Foundation /
 # COM / WinRT et pile réseau incluses). Gain mesuré : ~2 % sur la conversion — sans commune
 # mesure avec le risque. Ne pas le réintroduire sans une vraie campagne de test à 2 pairs.
+
+# libopus compilée depuis les sources sous Windows/MSVC : fork local d'audiopus_sys 0.1.8, sans le
+# dossier msvc/ de binaires précompilés. Voir vendor/audiopus_sys/FORK-GHOST-LINK.md.
+[patch.crates-io]
+audiopus_sys = { path = "vendor/audiopus_sys" }

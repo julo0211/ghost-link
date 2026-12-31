@@ -1,10 +1,29 @@
 // Petits utilitaires DOM + formatage, partagés par toute l'UI.
 
+import { estExpire, type Instant } from "./ephemere.js";
+import { ligneCitant } from "./libelle.js";
+import { ajouterNotice, ajouterRefus, completerNotice, texteNotices } from "./notices.js";
+
 /** Sélecteur court, typé. Par défaut HTMLElement ; précise le type pour les
  *  éléments spécifiques : `$<HTMLInputElement>("#x").value`. On considère que
  *  l'élément existe (tous les id ciblés sont dans index.html). */
 export function $<T extends Element = HTMLElement>(s: string): T {
   return document.querySelector(s) as unknown as T;
+}
+
+/** Crée un élément SANS parseur HTML. La CSP impose Trusted Types
+ *  (`require-trusted-types-for 'script'; trusted-types 'none'`) : affecter une chaîne à
+ *  innerHTML / outerHTML / insertAdjacentHTML lève une TypeError. L'UI construit donc le DOM
+ *  nœud par nœud, et un texte n'est jamais que du texte (textContent). Vider : replaceChildren(). */
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  classe?: string,
+  texte?: string,
+): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (classe) e.className = classe;
+  if (texte !== undefined) e.textContent = texte;
+  return e;
 }
 
 /** Ajoute une ligne au journal de l'app. */
@@ -14,9 +33,33 @@ export function $<T extends Element = HTMLElement>(s: string): T {
  *  session. 500 lignes couvrent très largement un diagnostic. */
 const MAX_LOG_LIGNES = 500;
 
+let notices: string[] = [];
+/** Notice PERSISTANTE dans la zone des bannières (fermée par OK). Pour tout échec qui doit être
+ *  vu : le Journal est dans les Réglages, fermés par défaut, donc un message qui n'y va que
+ *  passe pour « rien ne se passe » (leçon n° 7 de CLAUDE.md, retrouvée sur l'envoi de 200 Go).
+ *  Ici (et non dans transfer.ts) pour que state.ts puisse s'en servir sans importer de module métier.
+ *  Une notice pas encore fermée reste affichée au-dessus de la nouvelle (une par ligne). */
+export function notifier(texte: string): void {
+  montrerNotices((affichees) => ajouterNotice(affichees, texte));
+}
+/** Comme `notifier`, pour un résultat qui arrive membre par membre (voir `completerNotice`). */
+export function notifierSuite(debut: string, suite: string): void {
+  montrerNotices((affichees) => completerNotice(affichees, debut, suite));
+}
+/** Comme `notifier`, pour le refus d'une connexion avec `nom` (voir `ajouterRefus`). */
+export function notifierRefus(nom: string, pourquoi: string): void {
+  montrerNotices((affichees) => ajouterRefus(affichees, nom, pourquoi));
+}
+function montrerNotices(changer: (affichees: string[]) => string[]): void {
+  const banniere = $("#noticeBanner");
+  notices = changer(banniere.classList.contains("hidden") ? [] : notices);
+  $("#noticeText").textContent = texteNotices(notices);
+  banniere.classList.remove("hidden");
+}
+
 export function log(m: string): void {
   const d = document.createElement("div");
-  d.textContent = "• " + m;
+  d.textContent = "• " + ligneCitant(m);
   const box = document.getElementById("log");
   if (!box) return;
   box.prepend(d);
@@ -84,14 +127,6 @@ export function baseName(p: string): string {
 export function shortId(id: string): string {
   id = String(id);
   return id.length > 14 ? id.slice(0, 14) + "…" : id;
-}
-
-/** Borne un libellé d'origine DISTANTE avant affichage. Les noms auto-déclarés arrivent
- *  via read_lp16, borné seulement par son préfixe u16 (64 Kio) : aucun plafond sémantique,
- *  aucune élision. Sans ça un pseudo de 60 000 caractères casse la mise en page. */
-export function clampLabel(s?: string): string {
-  const v = String(s ?? "").trim();
-  return v.length > 40 ? v.slice(0, 40) + "…" : v;
 }
 
 // ----- Son de notification -----
@@ -169,6 +204,9 @@ export function playPing(kind: PingKind): void {
 // interdit une navigation top-level vers une data: URI — les deux sources d'images du chat
 // (data: en réception, blob: à l'envoi) seraient donc impossibles à ouvrir « à côté ».
 let viewerWired = false;
+/** Instant du message dont la visionneuse montre l'image. Elle expire d'elle-même : sa bulle a pu
+ *  être retirée avant (changement de groupe, plafond d'images). */
+let instantVisionneuse: Instant | undefined;
 function wireImgViewer(): void {
   if (viewerWired) return; // une seule fois : sinon les listeners s'empilent à chaque image
   viewerWired = true;
@@ -190,6 +228,7 @@ function wireImgViewer(): void {
   });
 }
 function closeImgViewer(): void {
+  instantVisionneuse = undefined;
   document.getElementById("imgViewWrap")?.classList.add("hidden");
   const big = document.getElementById("imgViewImg") as HTMLImageElement | null;
   // Détacher le repli AVANT de vider la source : retirer `src` fait passer l'image à
@@ -202,8 +241,9 @@ function closeImgViewer(): void {
   big?.removeAttribute("src");
 }
 /** Ouvre une image du chat en plein écran. `thumb` (la vignette déjà décodée) sert de
- *  repli si la source est un blob: déjà révoqué : on la recopie via un canvas. */
-export function openImgViewer(src: string, thumb?: HTMLImageElement): void {
+ *  repli si la source est un blob: déjà révoqué : on la recopie via un canvas. `t` : l'instant du
+ *  message. */
+export function openImgViewer(src: string, thumb: HTMLImageElement, t: Instant | undefined): void {
   wireImgViewer();
   const wrap = document.getElementById("imgViewWrap");
   const big = document.getElementById("imgViewImg") as HTMLImageElement | null;
@@ -212,7 +252,7 @@ export function openImgViewer(src: string, thumb?: HTMLImageElement): void {
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   big.onerror = () => {
     big.onerror = null;
-    if (!thumb || !thumb.naturalWidth) return;
+    if (!thumb.naturalWidth) return;
     const c = document.createElement("canvas");
     c.width = thumb.naturalWidth;
     c.height = thumb.naturalHeight;
@@ -224,6 +264,7 @@ export function openImgViewer(src: string, thumb?: HTMLImageElement): void {
     }
   };
   big.src = src;
+  instantVisionneuse = t;
   wrap.classList.remove("hidden");
   (document.getElementById("imgViewClose") as HTMLButtonElement | null)?.focus();
 }
@@ -255,27 +296,65 @@ export function clearImgBlobs(box: HTMLElement): void {
  *  déjà décodée par clôture) — ne pas supprimer ce repli. */
 const MAX_IMG_BUBBLES = 24;
 
+/** Libère le blob: d'une bulle image qu'on retire. */
+function libererBlob(box: HTMLElement, src: string): void {
+  if (!src.startsWith("blob:")) return;
+  URL.revokeObjectURL(src);
+  // Retirer du registre aussi : sinon la liste grossit indéfiniment et clearImgBlobs
+  // re-révoquerait des URL mortes (inoffensif, mais c'est une fuite de chaînes).
+  const list = imgBlobs.get(box);
+  if (list) {
+    const j = list.indexOf(src);
+    if (j >= 0) list.splice(j, 1);
+  }
+}
+
 /** Retire les bulles image les plus anciennes au-delà de MAX_IMG_BUBBLES, en libérant
  *  leurs blob:. Ne touche PAS aux bulles texte, qui ont leur propre plafond. */
 function trimImgBubbles(box: HTMLElement): void {
   const bulles = box.querySelectorAll<HTMLElement>('[data-img="1"]');
   const trop = bulles.length - MAX_IMG_BUBBLES;
   if (trop <= 0) return;
-  const list = imgBlobs.get(box);
   for (let i = 0; i < trop; i++) {
     const vieille = bulles[i];
-    const src = vieille.dataset.src || "";
-    if (src.startsWith("blob:")) {
-      URL.revokeObjectURL(src);
-      // Retirer du registre aussi : sinon la liste grossit indéfiniment et clearImgBlobs
-      // re-révoquerait des URL mortes (inoffensif, mais c'est une fuite de chaînes).
-      if (list) {
-        const j = list.indexOf(src);
-        if (j >= 0) list.splice(j, 1);
-      }
-    }
+    libererBlob(box, vieille.dataset.src || "");
     vieille.remove();
   }
+}
+
+// ---------- Messages éphémères à l'écran (couche 7, ephemere.ts) ----------
+
+/** Instant d'affichage de chaque bulle. Une WeakMap et non un attribut : rien de plus dans le
+ *  DOM, et une bulle retirée libère son entrée. */
+const instants = new WeakMap<HTMLElement, Instant>();
+
+export function maintenant(): Instant {
+  return { mono: performance.now(), mur: Date.now() };
+}
+
+/** Date une bulle de chat. `t` : l'instant d'origine d'un message rejoué (renderGroupMsgs) —
+ *  sans lui, chaque changement de groupe relancerait le délai de tout le tampon. */
+export function horodater(bulle: HTMLElement, t: Instant = maintenant()): void {
+  instants.set(bulle, t);
+}
+
+/** Ferme l'image ouverte en plein écran si le délai de son message est passé. */
+export function balayerVisionneuse(n: Instant, delaiS: number): void {
+  if (estExpire(instantVisionneuse, n, delaiS)) closeImgViewer();
+}
+
+/** Retire d'un conteneur de chat les bulles (texte et image) dont le délai est passé ; rend
+ *  leur nombre. */
+export function balayerBulles(box: HTMLElement, n: Instant, delaiS: number): number {
+  let retirees = 0;
+  for (const b of box.querySelectorAll<HTMLElement>(".msg")) {
+    if (!estExpire(instants.get(b), n, delaiS)) continue;
+    const src = b.dataset.src;
+    if (b.dataset.img === "1" && src !== undefined) libererBlob(box, src);
+    b.remove();
+    retirees++;
+  }
+  return retirees;
 }
 
 /** Bulles TEXTE conservées dans un conteneur de chat. Le tampon de groupe (S.groupMsgs)
@@ -301,7 +380,7 @@ export function addImgBubble(
   author?: string,
   from?: string,
   unverified?: boolean,
-): void {
+): HTMLElement {
   const m = document.createElement("div");
   m.className = "msg " + (who === "me" ? "me" : "them");
   // Marqueur d'élagage porté par un ATTRIBUT DE DONNÉES et non par une classe : le
@@ -315,7 +394,7 @@ export function addImgBubble(
     au.style.cssText = "font-size:11px;font-weight:700;opacity:.8;margin-bottom:2px";
     // data-from = code AUTHENTIFIÉ de l'expéditeur : cible du ré-étiquetage en place lors
     // d'un renommage. On ne peut PAS re-rendre le journal pour rafraîchir un libellé —
-    // renderGroupMsgs fait clearImgBlobs + innerHTML="" et ne rejoue que le texte, donc
+    // renderGroupMsgs fait clearImgBlobs + replaceChildren() et ne rejoue que le texte, donc
     // toutes les images affichées seraient détruites et leurs blob: révoqués.
     if (from) au.dataset.from = from;
     au.textContent = author.trim();
@@ -326,15 +405,17 @@ export function addImgBubble(
     list.push(src);
     imgBlobs.set(box, list);
   }
+  horodater(m);
   const img = document.createElement("img");
   img.src = src;
   img.loading = "lazy";
   img.style.cssText = "max-width:100%;max-height:320px;border-radius:8px;cursor:zoom-in;display:block";
   img.title = "Cliquer pour agrandir";
-  img.onclick = () => openImgViewer(src, img);
+  img.onclick = () => openImgViewer(src, img, instants.get(m));
   m.appendChild(img);
   box.appendChild(m);
   // AVANT le scroll : élaguer après aurait calculé scrollHeight sur une hauteur périmée.
   trimImgBubbles(box);
   box.scrollTop = box.scrollHeight;
+  return m;
 }

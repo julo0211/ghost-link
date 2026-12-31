@@ -1,0 +1,48 @@
+# Politique de chaîne d'approvisionnement (couche 9).
+#
+# Lue par cargo-deny quand il sera installé (étape utilisateur : `cargo install cargo-deny`),
+# avec : cargo deny check bans sources advisories
+# En attendant, `garde_dependances.rs` vérifie à chaque `cargo test` les sources, les sommes de
+# contrôle, la liste `[bans] deny` ci-dessous et l'inventaire du code natif ; `cargo audit`
+# couvre les avis RUSTSEC.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "deny"
+# Chaque exception dit pourquoi elle est acceptable AUJOURD'HUI ; à revoir à chaque mise à jour.
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "zip 4.6.1, tiré par tauri-plugin-updater =2.10.1 (gelé) : l'extraction n'a lieu qu'après la vérification minisign du paquet complet, donc inatteignable sans la clé de signature" },
+    { id = "RUSTSEC-2026-0368", reason = "zip 4.6.1 de l'updater gelé : même raison" },
+    { id = "RUSTSEC-2026-0369", reason = "zip 4.6.1 de l'updater gelé : même raison" },
+    { id = "RUSTSEC-2026-0429", reason = "zip 4.6.1 de l'updater gelé : même raison" },
+    { id = "RUSTSEC-2026-0545", reason = "zip 4.6.1 de l'updater gelé : même raison (aucune entrée AES n'est lue)" },
+    { id = "RUSTSEC-2026-0548", reason = "zip 4.6.1 de l'updater gelé : ZipStreamReader n'est pas utilisé" },
+    # RUSTSEC-2026-0150 (audiopus_sys non maintenu) retiré : audiopus_sys est désormais un fork local
+    # (vendor/audiopus_sys, [patch.crates-io]), que cargo audit / cargo deny ne rattachent plus à l'avis.
+    { id = "RUSTSEC-2026-0543", reason = "chrono non maintenu : dépendance transitive (iroh, lopdf), sans alternative à notre niveau ; aucune donnée de pair" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Un seul fournisseur TLS : ring, sous rustls épinglé (fournisseur_tls dans net.rs). Une seconde
+# pile TLS ou cryptographique en C élargirait la surface sans rien apporter.
+deny = [
+    { crate = "openssl", reason = "pile TLS en C : un seul fournisseur, ring" },
+    { crate = "openssl-sys", reason = "pile TLS en C : un seul fournisseur, ring" },
+    { crate = "native-tls", reason = "TLS du système : groupes et versions hors de notre contrôle" },
+    { crate = "aws-lc-rs", reason = "second fournisseur rustls : un seul fournisseur, ring" },
+    { crate = "aws-lc-sys", reason = "second fournisseur rustls : un seul fournisseur, ring" },
+    { crate = "aws-lc-fips-sys", reason = "second fournisseur rustls : un seul fournisseur, ring" },
+    { crate = "boring", reason = "pile TLS en C : un seul fournisseur, ring" },
+    { crate = "boring-sys", reason = "pile TLS en C : un seul fournisseur, ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

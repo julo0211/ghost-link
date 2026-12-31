@@ -17,8 +17,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use iroh::endpoint::Connection;
+use crate::tunnel::Lien;
 use tauri::AppHandle;
+use tokio::io::AsyncWriteExt;
 
 /// Cadence par défaut (Auto) : plafond 60 fps (l'adaptatif descend si le réseau sature).
 const FPS_DEFAULT: u32 = 60;
@@ -98,10 +99,11 @@ impl VideoShare {
     pub fn start(
         &self,
         app: AppHandle,
-        conns: Vec<(String, Connection)>,
+        conns: Vec<(String, Lien)>,
         rt: tokio::runtime::Handle,
         target: ShareTarget,
         quality: Quality,
+        exclus: crate::net::Exclus,
     ) -> anyhow::Result<StartInfo> {
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
@@ -113,7 +115,7 @@ impl VideoShare {
         {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                win::capture_encode_thread(app, conns, rt, stop, ready_tx, target, quality);
+                win::capture_encode_thread(app, conns, rt, stop, ready_tx, target, quality, exclus);
             });
         }
         // Init WGC + NVENC : rapide en pratique ; 10 s couvre un GPU occupé.
@@ -148,10 +150,11 @@ impl VideoShare {
     pub fn start(
         &self,
         _app: AppHandle,
-        _conns: Vec<(String, Connection)>,
+        _conns: Vec<(String, Lien)>,
         _rt: tokio::runtime::Handle,
         _target: ShareTarget,
         _quality: Quality,
+        _exclus: crate::net::Exclus,
     ) -> anyhow::Result<StartInfo> {
         Err(anyhow::anyhow!("partage d'écran natif non disponible sur cette plateforme"))
     }
@@ -194,7 +197,7 @@ pub fn list_windows() -> Vec<serde_json::Value> {
 /// sont bornées dans le temps : un pair qui ne lit jamais le flux (ancienne version
 /// de l'appli, connexion zombie) ne doit pas épingler cette tâche pour toujours.
 async fn peer_writer(
-    conn: Connection,
+    conn: Lien,
     mut rx: tokio::sync::mpsc::Receiver<Frame>,
     stop: Arc<AtomicBool>,
 ) {
@@ -229,7 +232,7 @@ async fn peer_writer(
             return;
         }
     }
-    let _ = send.finish();
+    let _ = send.shutdown().await;
 }
 
 /// File d'envoi d'un pair + état de saut (après un débordement, attendre une image clé).
@@ -247,6 +250,21 @@ struct PeerOut {
 struct DispatchOutcome {
     newly_dead: Vec<String>,
     congested: bool,
+}
+
+/// Ferme le flux des pairs exclus de l'appel pendant le partage : leur file tombe, leur
+/// `peer_writer` termine le flux (FIN, leur vignette s'éteint) et ils ne reçoivent plus d'image.
+/// Pas un échec de transmission : rien n'est annoncé comme « pair mort ». Rend leurs codes.
+fn couper_les_exclus(peers: &mut [PeerOut], exclus: &crate::net::Exclus) -> Vec<String> {
+    let mut coupes = Vec::new();
+    for p in peers.iter_mut().filter(|p| !p.dead) {
+        if crate::net::code_du_pair(&p.code).is_ok_and(|id| exclus.contient(&id)) {
+            p.dead = true;
+            p.tx = tokio::sync::mpsc::channel(1).0; // l'ancien émetteur tombe : la file se ferme
+            coupes.push(p.code.clone());
+        }
+    }
+    coupes
 }
 
 /// Diffuse une image encodée à tous les pairs, sans jamais bloquer l'encodeur.
@@ -310,6 +328,38 @@ mod tests {
         assert!(o.newly_dead.is_empty() && !o.congested);
     }
 
+    /// Audit 2026-11 : un membre exclu pendant un partage natif continuait de recevoir l'écran.
+    /// Son flux se ferme (FIN : sa vignette s'éteint), les autres ne perdent rien, et ce n'est pas
+    /// annoncé comme un pair « mort ». Réadmis, il ne revient pas dans CE partage : ses destinataires
+    /// sont figés au départ (limite documentée), le suivant le reprendra.
+    #[test]
+    fn po_c_le_partage_natif_ferme_le_flux_d_un_exclu() {
+        let id = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public();
+        let exclus = crate::net::Exclus::default();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<Frame>(8);
+        let (tx_c, mut rx_c) = tokio::sync::mpsc::channel::<Frame>(8);
+        let mut peers = vec![
+            PeerOut { code: id(1).to_string(), tx: tx_b, wait_key: false, dead: false },
+            PeerOut { code: id(2).to_string(), tx: tx_c, wait_key: false, dead: false },
+        ];
+        assert!(couper_les_exclus(&mut peers, &exclus).is_empty());
+        dispatch(&mut peers, &f(1, true));
+        exclus.regler(id(1), true);
+        assert_eq!(couper_les_exclus(&mut peers, &exclus), vec![id(1).to_string()]);
+        assert!(couper_les_exclus(&mut peers, &exclus).is_empty(), "coupé une seule fois");
+        let o = dispatch(&mut peers, &f(2, true));
+        assert!(o.newly_dead.is_empty(), "une exclusion n'est pas un échec de transmission");
+        assert_eq!(rx_b.try_recv().unwrap().id, 1);
+        assert_eq!(
+            rx_b.try_recv().err(),
+            Some(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "la file de l'exclu doit être fermée (son flux finit) et ne plus rien recevoir"
+        );
+        assert_eq!((rx_c.try_recv().unwrap().id, rx_c.try_recv().unwrap().id), (1, 2));
+        exclus.regler(id(1), false);
+        assert!(couper_les_exclus(&mut peers, &exclus).is_empty() && peers[0].dead);
+    }
+
     #[test]
     fn levels_for_scales_relative_to_target() {
         assert_eq!(super::win::levels_for(60)[0].0, 60);
@@ -370,7 +420,7 @@ mod win {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use iroh::endpoint::Connection;
+    use crate::tunnel::Lien;
     use tauri::{AppHandle, Emitter};
     use windows::core::Interface;
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -1249,14 +1299,16 @@ mod win {
     /// Thread principal du partage : capture + conversion + encodage + diffusion.
     /// `ready` reçoit UNE fois le résultat de l'init ((w,h) ou erreur) ; ensuite le
     /// thread vit jusqu'au drapeau `stop` (ou une erreur d'encodage, signalée à l'UI).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_encode_thread(
         app: AppHandle,
-        conns: Vec<(String, Connection)>,
+        conns: Vec<(String, Lien)>,
         rt: tokio::runtime::Handle,
         stop: Arc<AtomicBool>,
         ready: std::sync::mpsc::Sender<Result<(u32, u32, String, bool), String>>,
         target: super::ShareTarget,
         quality: super::Quality,
+        exclus: crate::net::Exclus,
     ) {
         unsafe {
             // Apartment WinRT multithread pour WGC ; toléré s'il est déjà initialisé.
@@ -1313,7 +1365,7 @@ mod win {
                 })
                 .collect();
 
-            let reason = encode_loop(&app, &cap, &enc, &stop, &mut peers, quality);
+            let reason = encode_loop(&app, &cap, &enc, &stop, &mut peers, quality, &exclus);
             // Fin propre : prévenir l'UI si on s'arrête sur une ERREUR (et non stop()).
             if let Err(e) = reason {
                 if !stop.load(Ordering::SeqCst) {
@@ -1348,7 +1400,12 @@ mod win {
         stop: &AtomicBool,
         peers: &mut [PeerOut],
         quality: super::Quality,
+        exclus: &crate::net::Exclus,
     ) -> anyhow::Result<()> {
+        // Exclus de l'appel pendant le partage : relu à chaque changement de la liste, et une fois
+        // ici pour celui qui l'aurait été entre `video_share_start` et ce point.
+        let mut veille = exclus.abonner();
+        super::couper_les_exclus(peers, exclus);
         // ENCODÉES, pas natives : c'est ce que bgra_to_nv12 remplit (voir grab_latest)
         // et ce que build_encoder a configuré — doivent rester en accord (sinon
         // c'est exactement le bug historique de trames corrompues).
@@ -1453,6 +1510,10 @@ mod win {
                 out_id += 1;
                 win_frames += 1;
                 win_bytes += data.len() as u64;
+                if veille.has_changed().unwrap_or(false) {
+                    veille.borrow_and_update();
+                    super::couper_les_exclus(peers, exclus);
+                }
                 let outcome = dispatch(peers, &Frame { id: out_id, key, data: bytes::Bytes::from(data) });
                 win_congested |= outcome.congested;
                 for code in outcome.newly_dead {

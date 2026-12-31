@@ -1,22 +1,36 @@
 // Groupes : channel multi-pairs (chat), appel de groupe (audio), vidéo (WebRTC), fichiers.
 import { invoke, listen } from "./tauri.js";
-import { $, log, fmt, addImgBubble, clearImgBlobs, clampLabel, playPing, trimTextBubbles, guessImageMime, mimeImageAccepte, versOctets, } from "./dom.js";
-import { S, PINV, GDECL, iceConfig, nativeVideoWanted, loadGroups, saveGroups, loadFriends, friendsOnly, memberName, isDeclaredLabel, saveGains, saveSGains, myName, } from "./state.js";
+import { stock } from "./stockage.js";
+import { $, el, log, fmt, addImgBubble, clearImgBlobs, playPing, trimTextBubbles, guessImageMime, mimeImageAccepte, versOctets, notifier, notifierSuite, horodater, maintenant, baseName, } from "./dom.js";
+import { clampLabel, nomDeGroupe } from "./libelle.js";
+import { S, PINV, GDECL, iceConfig, nativeVideoWanted, webrtcActif, loadGroups, saveGroups, loadFriends, friendsOnly, memberName, isDeclaredLabel, saveGains, saveSGains, myName, } from "./state.js";
+import { texteEchecNatif } from "./politique-video.js";
 import { showTab } from "./session.js";
 // Pas de cycle : friends.ts n'importe que tauri/dom/state/session, jamais groups.ts.
 import { startAliasEdit } from "./friends.js";
+import { badgeNonAppaire } from "./securite.js";
 import { makeIncomingPrivacyGate } from "./privacy-gate.js";
+import { avertirDuFichierRecu, imagePropre, montrerImageGroupe } from "./transfer.js";
+import { annoterBulle } from "./masque.js";
+import { effectifGroupe, noteManques, noteNonEnvoye } from "./diffusion-logique.js";
+import { mimeDepuisOctets } from "./mime-octets.js";
+import { doitJournaliser, codeDeTrame } from "./partage-logique.js";
+import { enregistrerVote, voixVivantes, denominateur, verdictExclusion, texteAvisExclusion, effectifTotal, AvisParTour, retirerDeLAppel, aReadmettre, } from "./exclusion-logique.js";
+import { FileConsentement, texteClicRefuse, texteOffrePerdue, texteReceptionArretee } from "./consentement-logique.js";
+import { gidRecevable } from "./cle-sure.js";
+import { INVITE_CHOIX } from "./choix-fichier-logique.js";
+import { afficherFichier, choisirFichier } from "./fichier-choisi.js";
 // ----- Invitations en attente (BUG-1 : fiables, ré-envoyées à la reconnexion) -----
 function loadPInv() {
     try {
-        return JSON.parse(localStorage.getItem(PINV) || "") || [];
+        return JSON.parse(stock.getItem(PINV) || "") || [];
     }
     catch {
         return [];
     }
 }
 function savePInv(a) {
-    localStorage.setItem(PINV, JSON.stringify(a));
+    stock.setItem(PINV, JSON.stringify(a));
 }
 function addPInv(member, gid, name, csv) {
     const a = loadPInv();
@@ -42,7 +56,7 @@ function flushPInv(member) {
 }
 function declinedGroups() {
     try {
-        return JSON.parse(localStorage.getItem(GDECL) || "") || [];
+        return JSON.parse(stock.getItem(GDECL) || "") || [];
     }
     catch {
         return [];
@@ -52,7 +66,7 @@ function addDeclined(id) {
     const a = declinedGroups();
     if (!a.includes(id)) {
         a.push(id);
-        localStorage.setItem(GDECL, JSON.stringify(a));
+        stock.setItem(GDECL, JSON.stringify(a));
     }
 }
 // Groupes pour lesquels un bip d'invitation a déjà été joué (dédup du SON uniquement, en
@@ -83,9 +97,7 @@ export function clearUnreadIfWatching(id) {
 }
 // ----- Rendu des groupes / membres -----
 function updateGroupLine(g) {
-    const total = g.members.length + 1;
-    const online = 1 + g.members.filter((c) => S.meshOnline.has(c)).length;
-    $("#groupMembersLine").textContent = "👥 " + total + " membres · " + online + " en ligne";
+    $("#groupMembersLine").textContent = "👥 " + effectifGroupe(g, S.meshOnline);
 }
 function renderGroupMembers(g) {
     const box = $("#groupMembers");
@@ -95,7 +107,7 @@ function renderGroupMembers(g) {
     // un simple changement de présence (refreshGroupCounts ← ghost-mesh-up/down).
     if (S.editingAlias)
         return;
-    box.innerHTML = "";
+    box.replaceChildren();
     const callActive = S.inGroupCall && S.groupCallId === g.id;
     const chip = (code, label, online, self) => {
         const c = document.createElement("div");
@@ -114,6 +126,9 @@ function renderGroupMembers(g) {
         t.textContent = label;
         c.appendChild(d);
         c.appendChild(t);
+        const ecarte = self || online ? null : badgeNonAppaire(code);
+        if (ecarte)
+            c.appendChild(ecarte);
         if (!self) {
             // Renommage local. C'est le SEUL chemin pour étiqueter un membre de groupe qui n'est
             // pas un ami — or ce sont précisément les gens qu'on veut le plus étiqueter, puisque
@@ -195,7 +210,7 @@ function paintVoicePresence() {
     if (hdr)
         hdr.textContent = n ? "🔊 " + n + " dans le vocal" : "";
 }
-function refreshGroupCounts() {
+export function refreshGroupCounts() {
     const g = loadGroups().find((x) => x.id === S.openGroupId);
     if (g) {
         updateGroupLine(g);
@@ -207,10 +222,10 @@ export function renderGroupFriends() {
     const box = $("#groupFriends");
     if (!box)
         return;
-    box.innerHTML = "";
+    box.replaceChildren();
     const fr = loadFriends();
     if (!fr.length) {
-        box.innerHTML = '<span class="hint">Ajoute d\'abord des amis (onglet Amis).</span>';
+        box.replaceChildren(el("span", "hint", "Ajoute d'abord des amis (onglet Amis)."));
         return;
     }
     fr.forEach((f) => {
@@ -234,13 +249,13 @@ export function renderGroupFriends() {
 // qu'il reçoit et, au quorum, retire la cible de SA liste + la met en liste noire de
 // groupe (pour qu'une sync de roster ne la ré-ajoute pas). Advisory : un client
 // malveillant peut s'ignorer, mais les honnêtes le lâchent.
-const KICK_TTL = 5 * 60 * 1000; // votes périmés après 5 min
+// Les règles (durée d'un vote, quorum, auto-exclusion) sont dans exclusion-logique.ts.
 function kickKey(gid, target) {
     return gid + "|" + target;
 }
 function kickedSet(gid) {
     try {
-        const m = JSON.parse(localStorage.getItem("ghostlink_kicked") || "{}");
+        const m = JSON.parse(stock.getItem("ghostlink_kicked") || "{}");
         return new Set(m[gid] || []);
     }
     catch {
@@ -250,7 +265,7 @@ function kickedSet(gid) {
 function saveKicked(gid, codes) {
     let m = {};
     try {
-        m = JSON.parse(localStorage.getItem("ghostlink_kicked") || "{}");
+        m = JSON.parse(stock.getItem("ghostlink_kicked") || "{}");
     }
     catch {
         /* repart d'un objet vide */
@@ -259,7 +274,7 @@ function saveKicked(gid, codes) {
         m[gid] = Array.from(codes);
     else
         delete m[gid];
-    localStorage.setItem("ghostlink_kicked", JSON.stringify(m));
+    stock.setItem("ghostlink_kicked", JSON.stringify(m));
 }
 // Diffuse MON set de membres pour ce groupe (union côté récepteur). `to` = destinataires
 // (défaut : tous les membres du groupe). Les tombstones de kick (kickedSet) restent LOCAUX
@@ -274,7 +289,7 @@ function broadcastRoster(g, to) {
 // (re)vient en ligne pour que sa tally atteigne le quorum même s'il a manqué le vote initial.
 function myVotes(gid) {
     try {
-        const m = JSON.parse(localStorage.getItem("ghostlink_myvotes") || "{}");
+        const m = JSON.parse(stock.getItem("ghostlink_myvotes") || "{}");
         return m[gid] || [];
     }
     catch {
@@ -284,7 +299,7 @@ function myVotes(gid) {
 function saveMyVote(gid, target, on) {
     let m = {};
     try {
-        m = JSON.parse(localStorage.getItem("ghostlink_myvotes") || "{}");
+        m = JSON.parse(stock.getItem("ghostlink_myvotes") || "{}");
     }
     catch {
         /* repart d'un objet vide */
@@ -298,7 +313,7 @@ function saveMyVote(gid, target, on) {
         m[gid] = Array.from(s);
     else
         delete m[gid];
-    localStorage.setItem("ghostlink_myvotes", JSON.stringify(m));
+    stock.setItem("ghostlink_myvotes", JSON.stringify(m));
 }
 function onlineMemberCount(g) {
     return 1 + g.members.filter((c) => S.meshOnline.has(c)).length; // + moi
@@ -314,31 +329,58 @@ function onlineMemberCount(g) {
  *  PORTÉE ASSUMÉE : ceci ferme « voter puis attendre le creux ». Voter directement pendant
  *  un creux reste possible — c'est la sémantique voulue (60 % des présents au vote). */
 const kickDenom = {};
-function kickQuorum(g, target) {
-    const live = onlineMemberCount(g);
-    // 60 % des en-ligne, plancher à 2 (jamais d'exclusion « solo »).
-    if (!target)
-        return Math.max(2, Math.ceil(0.6 * live));
+/** Un avis « vote contre moi atteint sur ma vue seulement » par tour de vote et par groupe. */
+const avisExclusion = new AvisParTour();
+/** Dépouille les votes contre `target` : le dénominateur mémorisé ne peut que monter tant que des
+ *  votes courent (quitter la salle ne doit jamais abaisser la barre d'un vote déjà entamé), et
+ *  s'oublie quand plus aucun vote n'est en vie. */
+function depouiller(g, target) {
     const k = kickKey(g.id, target);
-    if (!Object.keys(S.kickVotes[k] || {}).length) {
-        // Plus aucun vote en vie : le prochain repart de l'effectif du moment.
+    const enLigne = onlineMemberCount(g);
+    const voix = voixVivantes(S.kickVotes[k], Date.now());
+    const d = denominateur(kickDenom[k], enLigne, voix);
+    if (d === undefined)
         delete kickDenom[k];
-        return Math.max(2, Math.ceil(0.6 * live));
-    }
-    // Tant que des votes courent, le dénominateur ne peut que MONTER : quitter la salle
-    // ne doit jamais abaisser la barre d'un vote déjà entamé.
-    kickDenom[k] = Math.max(kickDenom[k] || 0, live);
-    return Math.max(2, Math.ceil(0.6 * kickDenom[k]));
+    else
+        kickDenom[k] = d;
+    return verdictExclusion({ cibleEstMoi: target === S.myCode, voix, denom: d ?? enLigne, totalMembres: effectifTotal(g.members, kickedSet(g.id)) });
 }
 function recordKickVote(gid, target, voter) {
     const key = kickKey(gid, target);
-    const now = Date.now();
     const votes = (S.kickVotes[key] = S.kickVotes[key] || {});
-    votes[voter] = now;
-    for (const v of Object.keys(votes))
-        if (now - votes[v] > KICK_TTL)
-            delete votes[v];
-    return Object.keys(votes).length;
+    // Premier vote vivant : nouveau tour. Le dénominateur repart de l'effectif du moment et l'avis
+    // d'auto-exclusion pourra de nouveau être donné.
+    if (enregistrerVote(votes, voter, Date.now())) {
+        delete kickDenom[key];
+        avisExclusion.nouveauTour(key);
+    }
+}
+/** Retire un exclu de l'appel EN COURS si c'est celui de ce groupe : voix, son d'écran et partage
+ *  natif côté Rust (group_call_exclude), connexion WebRTC ouverte avec lui, ses vignettes. La
+ *  connexion du maillage reste : il peut être dans un autre groupe. Les resynchronisations sur
+ *  ghost-mesh-up ne le rattachent plus, puisqu'il n'est plus dans g.members ; seule une
+ *  réinvitation (addMembersToGroup) le réadmet. */
+function retirerExcluDeLAppel(g, target) {
+    if (!retirerDeLAppel({ enAppel: S.inGroupCall, gidAppel: S.groupCallId, gid: g.id }))
+        return;
+    invoke("group_call_exclude", { peer: target, excluded: true })
+        .then(() => log("📵 " + memberName(target) + " retiré de l'appel en cours."))
+        .catch((e) => notifier("⚠️ " + memberName(target) + " n'a pas pu être retiré de l'appel en cours : " + e));
+    const st = S.pcs[target];
+    if (st) {
+        try {
+            st.pc.close();
+        }
+        catch (err) {
+            console.warn("fermeture WebRTC de l'exclu :", err);
+        }
+        delete S.pcs[target];
+    }
+    dropPeerTiles(target);
+    closeNativeRx(target);
+    if (nativeShareMembers)
+        nativeShareMembers = nativeShareMembers.filter((c) => c !== target);
+    delete S.voiceAct[target];
 }
 function applyKick(g, target) {
     const groups = loadGroups();
@@ -352,6 +394,7 @@ function applyKick(g, target) {
     saveKicked(g.id, s);
     delete S.kickVotes[kickKey(g.id, target)];
     delete kickDenom[kickKey(g.id, target)]; // sinon le dénominateur survivrait à la cible
+    retirerExcluDeLAppel(g, target);
     renderGroups();
     if (S.openGroupId === g.id)
         refreshGroupCounts();
@@ -360,36 +403,57 @@ function applyKick(g, target) {
     log("🚫 " + memberName(target) + " exclu du groupe « " + g.name + " » (vote atteint).");
 }
 function tallyKick(g, target) {
-    const n = Object.keys(S.kickVotes[kickKey(g.id, target)] || {}).length;
-    // `target` est INDISPENSABLE ici : il est optionnel dans la signature, donc l'ancien
-    // appel `kickQuorum(g)` compilerait sans erreur et le dénominateur mémorisé ne servirait
-    // jamais — le correctif serait un no-op silencieux.
-    const q = kickQuorum(g, target);
-    if (n >= q) {
-        if (target === S.myCode) {
-            // C'est MOI qui suis exclu : quitter le groupe et le dire (sinon je resterais
-            // dedans à envoyer/recevoir sans que personne ne me voie).
-            leaveGroupSelf(g, "🚫 Tu as été exclu du groupe « " + g.name + " » (vote des membres).");
-        }
-        else {
-            applyKick(g, target);
-        }
+    const v = depouiller(g, target);
+    if (v.action === "exclure") {
+        applyKick(g, target);
+    }
+    else if (v.action === "quitter") {
+        // C'est MOI qui suis exclu, par 60 % de TOUS les membres : quitter le groupe et le dire
+        // (sinon je resterais dedans à envoyer/recevoir sans que personne ne me voie).
+        leaveGroupSelf(g, "🚫 Tu as été exclu du groupe « " + g.name + " » (vote de " + v.voix + " membres).");
+    }
+    else if (v.action === "avis") {
+        // Quorum atteint sur MA vue des membres en ligne seulement (je ne vois que mes amis) : le
+        // groupe est gardé, l'utilisateur est prévenu une fois par tour de vote et peut partir.
+        if (avisExclusion.aDonner(kickKey(g.id, target)))
+            montrerAvisExclusion(g, v.voix);
     }
     else if (S.openGroupId === g.id) {
-        log("🗳️ Exclure " + memberName(target) + " : " + n + "/" + q + " votes.");
+        log("🗳️ Exclure " + memberName(target) + " : " + v.voix + "/" + v.quorum + " votes.");
     }
 }
-/// Je quitte le groupe (exclu par vote) : arrêt d'appel/partage, retrait local, message.
+const avisFile = new FileConsentement();
+let avisNumero = 0;
+let avisAffiche;
+function peindreAvisExclusion() {
+    const a = avisFile.tete();
+    avisAffiche = a?.id;
+    if (!a) {
+        $("#kickAvisBanner").classList.add("hidden");
+        return;
+    }
+    $("#kickAvisText").textContent = "🗳️ " + texteAvisExclusion(a.voix, a.name, a.enAppel);
+    $("#kickAvisBanner").classList.remove("hidden");
+}
+function montrerAvisExclusion(g, voix) {
+    for (const a of avisFile.liste().filter((x) => x.gid === g.id))
+        avisFile.retirer(a.id, Date.now());
+    const enAppel = retirerDeLAppel({ enAppel: S.inGroupCall, gidAppel: S.groupCallId, gid: g.id });
+    avisFile.ajouter({ id: ++avisNumero, gid: g.id, name: g.name, voix, enAppel }, Date.now());
+    log("🗳️ " + texteAvisExclusion(voix, g.name, enAppel));
+    peindreAvisExclusion();
+}
+function oublierAvisExclusion(gid) {
+    for (const a of avisFile.liste().filter((x) => x.gid === gid))
+        avisFile.retirer(a.id, Date.now());
+    peindreAvisExclusion();
+}
+/// Je quitte le groupe (exclu par vote) : comme un départ volontaire, plus l'oubli des votes contre moi.
 function leaveGroupSelf(g, msg) {
-    if (S.inGroupCall && S.groupCallId === g.id)
-        stopGroupCall();
-    const groups = loadGroups().filter((x) => x.id !== g.id);
-    saveGroups(groups);
+    quitterGroupe(g);
     delete S.kickVotes[kickKey(g.id, S.myCode)];
-    if (S.openGroupId === g.id)
-        closeGroup();
-    renderGroups();
     log(msg);
+    notifier(msg); // le groupe disparaît de la liste : dire pourquoi
 }
 function castKick(g, target) {
     if (!S.myCode || target === S.myCode || !g.members.includes(target))
@@ -397,7 +461,7 @@ function castKick(g, target) {
     if (!confirm("Voter pour exclure " + memberName(target) + " du groupe « " + g.name + " » ?"))
         return;
     recordKickVote(g.id, target, S.myCode);
-    invoke("send_kick", { members: g.members, gid: g.id, target, voter: S.myCode }).catch(() => { });
+    invoke("send_kick", { members: g.members, gid: g.id, target, voter: S.myCode }).catch((e) => notifier("🗳️ Ton vote contre " + memberName(target) + " n'est arrivé chez personne dans « " + g.name + " » (" + e + "). Il repartira quand un membre se reconnectera."));
     saveMyVote(g.id, target, true); // mémoriser MON vote → re-gossip aux pairs qui reviennent en ligne
     tallyKick(g, target);
 }
@@ -448,6 +512,7 @@ function addMembersToGroup(g, newCodes) {
     saveKicked(g.id, kset);
     gi.members = Array.from(new Set([...gi.members, ...newCodes])).filter((c) => c && c !== S.myCode);
     saveGroups(groups);
+    readmettreDansLAppel(gi, newCodes);
     const rosterCsv = [S.myCode, ...gi.members].join(",");
     // Les NOUVEAUX : invitation (bannière chez eux) + mise en attente si hors ligne.
     newCodes.forEach((code) => {
@@ -461,14 +526,55 @@ function addMembersToGroup(g, newCodes) {
     refreshGroupCounts();
     log("➕ " + newCodes.length + " membre(s) ajouté(s) au groupe « " + g.name + " ».");
 }
+/** Réinvités pendant l'appel de CE groupe : lever leur exclusion de l'appel, puis les rattacher
+ *  (group_call_sync). Sans le sync, un réadmis n'est pas rattaché. Un partage natif déjà lancé ne
+ *  le reprend pas (destinataires figés au départ) : le suivant le reprendra. */
+function readmettreDansLAppel(g, nouveaux) {
+    const readmis = aReadmettre({ enAppel: S.inGroupCall, gidAppel: S.groupCallId, gid: g.id, nouveaux });
+    if (!readmis.length)
+        return;
+    Promise.all(readmis.map((peer) => invoke("group_call_exclude", { peer, excluded: false })))
+        .then(() => invoke("group_call_sync", { members: g.members }))
+        .then((n) => {
+        if (!n)
+            return;
+        // Le mixeur a oublié leurs volumes au retrait (GroupCall::retirer) : les repousser.
+        readmis.forEach(repousserGains);
+        log("🔊 " + readmis.map((c) => memberName(c)).join(", ") + " réadmis dans l'appel en cours.");
+    })
+        .catch((e) => notifier("⚠️ Réadmission dans l'appel en cours impossible : " + e));
+    // WebRTC : si je partage déjà caméra ou écran, le servir comme un arrivant (ghost-mesh-up).
+    if ((S.localCam || S.localScreen) && webrtcActif()) {
+        readmis.filter((c) => S.meshOnline.has(c) && !S.pcs[c]).forEach((c) => getPc(c));
+    }
+}
+/** Quitte (ou supprime) un groupe chez moi : appel raccroché, invitations et votes oubliés. */
+function quitterGroupe(g) {
+    // Si un appel de CE groupe est en cours (même s'il n'est pas le groupe OUVERT),
+    // raccrocher AVANT de le supprimer : sinon micro/partage continueraient d'émettre
+    // vers un groupe disparu et aucun bouton ne permettrait plus de raccrocher.
+    if (S.inGroupCall && S.groupCallId === g.id)
+        stopGroupCall();
+    // Par ID, pas par l'index capté au rendu : s'il est périmé on supprimerait un AUTRE
+    // groupe (même défaut déjà corrigé pour les amis, cf. removeFriend).
+    saveGroups(loadGroups().filter((x) => x.id !== g.id));
+    clearPInvGroup(g.id);
+    myVotes(g.id).forEach((t) => saveMyVote(g.id, t, false)); // ne plus re-gossiper mes votes d'un groupe quitté
+    delete S.groupMsgs[g.id]; // purge de l'historique de chat du groupe supprimé
+    delete S.voicePresence[g.id]; // purge des pastilles « dans le vocal » de ce groupe
+    oublierAvisExclusion(g.id);
+    renderGroups();
+    if (S.openGroupId === g.id)
+        closeGroup();
+}
 export function renderGroups() {
     const box = $("#groupList");
     if (!box)
         return;
-    box.innerHTML = "";
+    box.replaceChildren();
     const gs = loadGroups();
     if (!gs.length) {
-        box.innerHTML = '<div class="empty">Aucun groupe.</div>';
+        box.replaceChildren(el("div", "empty", "Aucun groupe."));
         return;
     }
     gs.forEach((g) => {
@@ -478,11 +584,10 @@ export function renderGroups() {
         const av = document.createElement("span");
         av.className = "av";
         av.textContent = (g.name.trim()[0] || "#").toUpperCase();
-        const onl = 1 + g.members.filter((c) => S.meshOnline.has(c)).length;
         const nm = document.createElement("span");
         nm.className = "grow";
         nm.textContent = g.name;
-        nm.title = g.members.length + 1 + " membres · " + onl + " en ligne";
+        nm.title = effectifGroupe(g, S.meshOnline);
         // Pastille de non-lu LUE DEPUIS S à chaque rendu (cf. pushGroupMsg) : c'est ce qui la
         // fait survivre au re-rendu déclenché par un changement de présence.
         const un = S.unread[g.id] || 0;
@@ -501,21 +606,7 @@ export function renderGroups() {
             e.stopPropagation();
             if (!confirm('Supprimer / quitter le groupe « ' + g.name + " » ?"))
                 return;
-            // Si un appel de CE groupe est en cours (même s'il n'est pas le groupe OUVERT),
-            // raccrocher AVANT de le supprimer : sinon micro/partage continueraient d'émettre
-            // vers un groupe disparu et aucun bouton ne permettrait plus de raccrocher.
-            if (S.inGroupCall && S.groupCallId === g.id)
-                stopGroupCall();
-            // Par ID, pas par l'index capté au rendu : s'il est périmé on supprimerait un AUTRE
-            // groupe (même défaut déjà corrigé pour les amis, cf. removeFriend).
-            saveGroups(loadGroups().filter((x) => x.id !== g.id));
-            clearPInvGroup(g.id);
-            myVotes(g.id).forEach((t) => saveMyVote(g.id, t, false)); // ne plus re-gossiper mes votes d'un groupe quitté
-            delete S.groupMsgs[g.id]; // purge de l'historique de chat du groupe supprimé
-            delete S.voicePresence[g.id]; // purge des pastilles « dans le vocal » de ce groupe
-            renderGroups();
-            if (S.openGroupId === g.id)
-                closeGroup();
+            quitterGroupe(g);
         };
         d.onclick = () => openGroup(g.id);
         d.appendChild(av);
@@ -554,7 +645,10 @@ function closeGroup() {
     showTab("connect");
 }
 // ----- Chat de groupe -----
-function addGroupMsgDom(author, text, who, from) {
+/** Bulle à l'écran de chaque message du tampon : la note d'un envoi arrive après elle. */
+const bullesGroupe = new WeakMap();
+function addGroupMsgDom(msg) {
+    const { author, text, who, from, t } = msg;
     const box = $("#groupChatLog");
     const m = document.createElement("div");
     m.className = "msg " + (who === "me" ? "me" : "them");
@@ -576,7 +670,11 @@ function addGroupMsgDom(author, text, who, from) {
     const b = document.createElement("div");
     b.textContent = text;
     m.appendChild(b);
+    horodater(m, t);
     box.appendChild(m);
+    bullesGroupe.set(msg, m);
+    if (msg.note)
+        annoterBulle(m, msg.note);
     // S.groupMsgs est plafonné à 200, mais ce plafond ne borne que le REJEU : sans ceci le
     // DOM grandit à chaque message reçu pendant toute la session. Élaguer AVANT le scroll.
     trimTextBubbles(box);
@@ -589,25 +687,33 @@ function renderGroupMsgs() {
     // ⚠️ NE JAMAIS appeler cette fonction pour rafraîchir un LIBELLÉ : elle détruit toutes
     // les images affichées (elles ne sont pas dans S.groupMsgs). Utiliser relabelPeer.
     clearImgBlobs(box);
-    box.innerHTML = "";
-    (S.groupMsgs[S.openGroupId || ""] || []).forEach((m) => addGroupMsgDom(m.author, m.text, m.who, m.from));
+    box.replaceChildren();
+    (S.groupMsgs[S.openGroupId || ""] || []).forEach(addGroupMsgDom);
+}
+/** Dit sous un message envoyé ce qu'il est devenu : dans le tampon (rejoué avec lui) et sur sa bulle. */
+function noterMsgGroupe(msg, note) {
+    msg.note = note;
+    const bulle = bullesGroupe.get(msg);
+    if (bulle)
+        annoterBulle(bulle, note);
 }
 function pushGroupMsg(id, author, text, who, from) {
-    (S.groupMsgs[id] = S.groupMsgs[id] || []).push({ author, from, text, who });
+    const msg = { author, from, text, who, t: maintenant() };
+    (S.groupMsgs[id] = S.groupMsgs[id] || []).push(msg);
     if (S.groupMsgs[id].length > 200)
         S.groupMsgs[id].shift();
     if (S.openGroupId === id)
-        addGroupMsgDom(author, text, who, from);
+        addGroupMsgDom(msg);
     // `who !== "me"` est OBLIGATOIRE : pushGroupMsg est AUSSI le chemin de MES propres
     // messages sortants (sendGroupMsg passe who = "me"). Sans ce terme, mon propre message
     // incrémenterait ma propre pastille dès que la fenêtre a perdu le focus — un invariant
     // qui dépendrait d'une coïncidence plutôt que d'une intention.
     if (who === "me")
-        return;
+        return msg;
     // Muet pendant un appel de groupe : un bip dans le casque est pire que rien.
     if (!S.inGroupCall)
         playPing("msg");
-    // Le compteur vit dans S, JAMAIS dans le DOM : renderGroups vide #groupList en innerHTML
+    // Le compteur vit dans S, JAMAIS dans le DOM : renderGroups vide #groupList (replaceChildren)
     // et refreshGroupCounts le re-rend à chaque ghost-mesh-up/down — une pastille peinte dans
     // le DOM disparaîtrait au premier changement de présence.
     // On incrémente sauf si l'utilisateur REGARDE ce groupe — voir watchingGroup : tester
@@ -616,25 +722,51 @@ function pushGroupMsg(id, author, text, who, from) {
         S.unread[id] = (S.unread[id] || 0) + 1;
         renderGroups();
     }
+    return msg;
 }
-function sendGroupMsg() {
+/** Couche 6 : un message du groupe vient d'arriver d'un membre connu → la couverture démarre (ou
+ *  se prolonge) sur les liens vers TOUS les membres, pas seulement vers l'auteur. Sans cela, le
+ *  premier message de chacun se verrait sur ses liens encore muets. À n'appeler qu'APRÈS le
+ *  contrôle d'appartenance : un non-membre ne doit pas pouvoir nous faire émettre. */
+function couvrirGroupe(members) {
+    invoke("couvrir_groupe", { members }).catch((e) => log("Couverture du groupe : " + e));
+}
+async function sendGroupMsg() {
     if (!S.openGroupId)
         return;
-    const text = $("#groupChatInput").value.trim();
+    const champ = $("#groupChatInput");
+    const text = champ.value.trim();
     if (!text)
         return;
     const g = loadGroups().find((x) => x.id === S.openGroupId);
     if (!g)
         return;
-    invoke("send_gchat", { members: g.members, gid: g.id, name: myName(), text }).catch((e) => log("Groupe : " + e));
-    pushGroupMsg(g.id, myName() || "moi", text, "me");
-    $("#groupChatInput").value = "";
+    // Couche 6 : le message part en cellules, au prochain créneau ; on l'affiche sans attendre. Sa bulle dit
+    // ensuite quels membres reliés ne l'ont pas reçu. Rust rend une erreur s'il n'est parti chez PERSONNE
+    // (aucun autre membre relié compris) : elle doit se voir, et le texte revient dans le champ, comme à
+    // deux (leçon n° 7).
+    champ.value = "";
+    const msg = pushGroupMsg(g.id, myName() || "moi", text, "me");
+    try {
+        const manques = await invoke("send_gchat", { members: g.members, gid: g.id, name: myName(), text });
+        const note = noteManques(manques.map((c) => memberName(c)));
+        if (note)
+            noterMsgGroupe(msg, note);
+    }
+    catch (e) {
+        noterMsgGroupe(msg, noteNonEnvoye(String(e)));
+        if (S.openGroupId === g.id && !champ.value)
+            champ.value = text;
+        const t = "💬 Message non envoyé au groupe « " + g.name + " » : " + e;
+        log(t);
+        notifier(t);
+    }
 }
 // ----- Images/GIF inline de groupe (Task 3.4) -----
 // Même limite que le 1-à-1 : au-delà, pas de chemin fichier disponible pour un
-// File du picker/presse-papiers — le glisser-déposer garde le flux fichier
-// existant (send_gfile), sans rendu inline côté groupe (voir listener
-// ghost-grecv-done plus bas : l'événement groupe ne porte pas de `path`).
+// File du picker/presse-papiers. Une image GLISSÉE plus lourde part en fichier
+// (send_gfile, transfer.ts) ; à la réception, ghost-grecv-done (plus bas) en affiche
+// l'aperçu si l'expéditeur est membre du groupe ouvert.
 const MAX_INLINE_GIMG = 5 * 1024 * 1024;
 async function sendImageGroup(f) {
     if (!S.openGroupId)
@@ -645,35 +777,32 @@ async function sendImageGroup(f) {
     // Même règle qu'en 1-à-1 : un type hors liste blanche serait jeté en silence par chaque
     // membre, après qu'on a affiché NOTRE bulle comme envoyée.
     if (!mimeImageAccepte(f.type)) {
-        log("Image « " + (f.type || "type inconnu") + " » non prise en charge — PNG, JPEG, GIF ou WebP uniquement.");
+        const t = "Image « " + (f.type || "type inconnu") + " » non prise en charge — PNG, JPEG, GIF ou WebP uniquement.";
+        log(t);
+        notifier(t);
         return;
     }
     if (f.size > MAX_INLINE_GIMG) {
-        log("Image > 5 Mo — glisse-la sur la fenêtre pour l'envoyer en fichier.");
+        const t = "Image > 5 Mo — glisse-la sur la fenêtre pour l'envoyer en fichier.";
+        log(t);
+        notifier(t);
         return;
     }
     try {
-        const buf = new Uint8Array(await f.arrayBuffer());
-        await invoke("send_gimg", {
+        const p = await imagePropre(f); // couche 9 : ré-encodée avant affichage et envoi
+        const manques = await invoke("send_gimg", {
             members: g.members,
             gid: g.id,
             author: myName(),
             name: f.name,
-            mime: f.type,
-            data: Array.from(buf),
+            mime: p.mime,
+            data: Array.from(p.octets),
         });
-        // L'utilisateur a pu ouvrir un AUTRE groupe pendant les await (arrayBuffer + invoke) :
-        // ne pas écrire ma bulle dans le #groupChatLog d'un groupe différent de celui d'envoi.
-        if (S.openGroupId !== g.id)
-            return;
-        const box = $("#groupChatLog");
-        // Le blob reste VIVANT tant que la bulle est à l'écran (la visionneuse plein écran
-        // recharge cette même URL au clic) ; addImgBubble l'enregistre et il est révoqué au
-        // vidage du log (clearImgBlobs dans renderGroupMsgs).
-        addImgBubble(box, URL.createObjectURL(f), "me");
+        montrerImageGroupe(g, p.octets, p.mime, manques);
     }
     catch (e) {
         log("Image de groupe : " + e);
+        notifier("🖼️ Image non envoyée : " + e);
     }
 }
 function pickAndSendImageGroup() {
@@ -716,7 +845,7 @@ function refreshGroupCallUI() {
 async function startGroupCall(g, announce) {
     $("#btnGroupCall").disabled = true;
     try {
-        await invoke("group_call_start", { members: g.members, gid: g.id, announce });
+        const nonAnnonce = await invoke("group_call_start", { members: g.members, gid: g.id, announce });
         // Re-pousser les gains de voix PERSISTÉS. GroupCall::start vide la map du mixeur
         // (p.clear()) et receive_group_voice recrée chaque entrée à 1.0 via or_insert : sans
         // ce re-push, régler un pair à 130 % puis raccrocher/rejoindre laisse le CURSEUR à
@@ -743,6 +872,8 @@ async function startGroupCall(g, announce) {
         }, 1000);
         refreshGroupCallUI();
         log("📞 Appel de groupe " + (announce ? "lancé" : "rejoint") + ".");
+        if (nonAnnonce)
+            notifier("📞 L'appel dans « " + g.name + " » est lancé, mais personne n'a été prévenu (" + nonAnnonce + "). Raccroche, puis relance-le.");
     }
     catch (e) {
         log("Appel groupe : " + e);
@@ -862,6 +993,15 @@ function dropTile(key) {
 // écran), toutes synchronisées via les sélecteurs data-snd / data-vol. Le son passe
 // par le mixeur natif de l'appel (screen_audio_gain) et, si présent, par la piste
 // WebRTC du <video> (video.volume, plafonné à 1.0).
+/** Le mixeur repart à 100 % pour un pair (re)rattaché à l'appel : re-pousser SES volumes persistés,
+ *  voix et son de partage (même raison que le re-push après group_call_start). */
+function repousserGains(peer) {
+    const v = S.groupGains[peer];
+    if (v != null && v !== 100) {
+        invoke("group_call_volume", { peer, vol: v / 100 }).catch((e) => log("Volume de " + memberName(peer) + " non repoussé (" + e + ")."));
+    }
+    applyStreamGain(peer);
+}
 function applyStreamGain(peer, video) {
     const muted = !!S.screenMuted[peer];
     const pct = S.screenGains[peer] ?? 100;
@@ -1245,6 +1385,11 @@ function disarmScreenWatchdog() {
 function getPc(peer) {
     if (S.pcs[peer])
         return S.pcs[peer];
+    // Couche 1 : l'UNIQUE construction de RTCPeerConnection. Les entrées (caméra, écran WebRTC,
+    // signal entrant) vérifient déjà webrtcActif() ; ce garde-fou fait d'un oubli une erreur
+    // visible plutôt qu'une connexion WebRTC ouverte malgré le réglage.
+    if (!webrtcActif())
+        throw new Error("WebRTC est coupé dans les Réglages : aucune connexion vidéo WebRTC n'est ouverte.");
     const pc = new RTCPeerConnection(iceConfig());
     const st = { pc, makingOffer: false, polite: (S.myCode || "") < peer };
     S.pcs[peer] = st;
@@ -1350,18 +1495,18 @@ function removeStreamFromPcs(stream) {
     }));
 }
 function videoPrivacyOk() {
-    if (localStorage.getItem("ghostlink_video_ok") === "1")
+    if (stock.getItem("ghostlink_video_ok") === "1")
         return true;
-    const ok = confirm("⚠️ Confidentialité — la vidéo WebRTC (caméra, et partage d'écran si le partage natif est désactivé) ouvre une connexion DIRECTE : ton adresse IP devient visible par les membres du groupe, et un serveur STUN public (Google) est contacté. Cela vaut aussi bien quand tu ÉMETS que quand tu REÇOIS le flux d'un membre. Le chat, les fichiers et la voix restent relayés. Activer la vidéo WebRTC quand même ?");
+    const ok = confirm("⚠️ Confidentialité — la vidéo WebRTC (caméra, et partage d'écran si le partage natif est désactivé) ouvre une connexion DIRECTE : ton adresse IP devient visible par les membres du groupe, et par le serveur STUN des Réglages s'il y en a un. Son chiffrement (DTLS de Chromium) n'est PAS post-quantique. Cela vaut aussi bien quand tu ÉMETS que quand tu REÇOIS le flux d'un membre. Le chat, les fichiers, la voix et le partage d'écran natif restent sur le canal chiffré habituel. Activer la vidéo WebRTC quand même ?");
     if (ok)
-        localStorage.setItem("ghostlink_video_ok", "1");
+        stock.setItem("ghostlink_video_ok", "1");
     return ok;
 }
 // Même consentement, mais déclenché par un signal ENTRANT d'un pair : une invite par fenêtre, jamais
 // une par signal (confirm() est modal — voir privacy-gate.ts). Les gestes de l'utilisateur (caméra,
 // partage d'écran) gardent videoPrivacyOk : un refus ne doit jamais l'empêcher de réessayer.
 const videoPrivacyOkEntrant = makeIncomingPrivacyGate({
-    accepted: () => localStorage.getItem("ghostlink_video_ok") === "1",
+    accepted: () => stock.getItem("ghostlink_video_ok") === "1",
     prompt: videoPrivacyOk,
     now: () => Date.now(),
 });
@@ -1373,6 +1518,10 @@ function inThisCall() {
 async function startCam() {
     if (camBusy)
         return; // capture déjà en cours de démarrage (double-clic)
+    if (!webrtcActif()) {
+        notifier("📵 La caméra passe par WebRTC, coupé par défaut : chiffrement de Chromium non post-quantique, adresse IP exposée aux membres. Réglages → « Vidéo WebRTC » pour l'activer.");
+        return;
+    }
     if (!loadGroups().some((x) => x.id === S.openGroupId)) {
         log("Ouvre un groupe d'abord.");
         return;
@@ -1384,7 +1533,7 @@ async function startCam() {
     // Même garde que startScreen : le confirm() du tout premier usage vidéo consomme
     // l'activation utilisateur — getUserMedia est moins strict que getDisplayMedia,
     // mais on garde un comportement identique et prévisible.
-    const firstPrivacy = localStorage.getItem("ghostlink_video_ok") !== "1";
+    const firstPrivacy = stock.getItem("ghostlink_video_ok") !== "1";
     if (!videoPrivacyOk())
         return;
     if (firstPrivacy) {
@@ -1426,9 +1575,9 @@ async function startScreen() {
         log("📞 Rejoins d'abord l'appel de groupe — comme sur Discord, l'écran se partage dans l'appel.");
         return;
     }
-    // 🧪 Chemin NATIF (Réglages) : ouvrir le picker (écran OU fenêtre). Pas de
-    // getDisplayMedia, pas de WebRTC, pas de confirm() de confidentialité — aucune IP
-    // exposée, aucun STUN contacté.
+    // Chemin NATIF, le défaut (politique-video.ts) : ouvrir le picker (écran OU fenêtre). Pas de
+    // getDisplayMedia, pas de WebRTC, pas de confirm() de confidentialité : aucun STUN contacté,
+    // et l'image suit la connexion déjà ouverte avec chaque membre (en direct, il voit déjà l'IP).
     if (nativeVideoWanted()) {
         const g = loadGroups().find((x) => x.id === S.openGroupId);
         if (g)
@@ -1438,7 +1587,7 @@ async function startScreen() {
     // Au TOUT premier usage vidéo, le confirm() de confidentialité consomme le délai
     // d'activation utilisateur (~5 s, Chromium 111+) : getDisplayMedia rejetterait
     // InvalidStateError. On s'arrête proprement et on demande un clic « frais ».
-    const firstPrivacy = localStorage.getItem("ghostlink_video_ok") !== "1";
+    const firstPrivacy = stock.getItem("ghostlink_video_ok") !== "1";
     if (!videoPrivacyOk())
         return;
     if (firstPrivacy) {
@@ -1505,7 +1654,7 @@ async function startScreen() {
         // Le flux navigateur ne porte JAMAIS d'audio (cf. anti-écho ci-dessus) : le son
         // système passe toujours par le repli natif, écran entier comme fenêtre. Ce confirm()
         // arrive APRÈS le lancement du partage — plus d'activation utilisateur à préserver.
-        const wantNative = confirm("Partager aussi le SON ?\n\nghost link peut capter le son système en natif (TOUT le son du PC, pas seulement la fenêtre partagée). Les voix de l'appel en sont exclues à la source — personne ne s'entend en écho. Le flux chiffré part vers les membres du groupe en ligne ; seuls ceux qui ont rejoint l'appel l'entendent.\n\nOK = capter le son système · Annuler = vidéo seule (pour ajouter le son ensuite : arrête ⏹️ puis relance le partage)");
+        const wantNative = confirm("Partager aussi le SON ?\n\nghost link peut capter le son système en natif (TOUT le son du PC, pas seulement la fenêtre partagée). Les voix de l'appel en sont exclues à la source — personne ne s'entend en écho. Le flux chiffré part vers les membres du groupe reliés à toi ; seuls ceux qui ont rejoint l'appel l'entendent.\n\nOK = capter le son système · Annuler = vidéo seule (pour ajouter le son ensuite : arrête ⏹️ puis relance le partage)");
         if (!wantNative)
             return;
         // Garde anti-course : le partage a pu être arrêté PENDANT le confirm (bouton stop
@@ -1533,7 +1682,9 @@ async function startScreen() {
             log("🔊 Son système capté en natif — les voix de l'appel sont exclues du flux (pas d'écho).");
         }
         catch (e) {
-            log("🔇 Repli natif indisponible (" + e + ").");
+            const t = "🔇 Partage d'écran sans le son (" + e + ").";
+            log(t);
+            notifier(t);
         }
     }
     finally {
@@ -1574,7 +1725,7 @@ function stopScreen() {
     disarmScreenWatchdog();
     if (screenAudioNative) {
         screenAudioNative = false;
-        invoke("screen_audio_stop").catch(() => { });
+        invoke("screen_audio_stop").catch((e) => notifier("⚠️ La capture du son de ton PC n'a pas pu être arrêtée (" + e + ") : il part peut-être encore vers l'appel. Raccroche, ou ferme ghost link."));
     }
     if (S.localScreen) {
         removeStreamFromPcs(S.localScreen);
@@ -1583,6 +1734,46 @@ function stopScreen() {
     }
     dropTile("moi_screen");
     $("#btnGroupScreen").textContent = "🖥️ Écran";
+}
+// Pairs dont on a déjà signalé, depuis le lancement, qu'on ignore leur vidéo WebRTC.
+const webrtcCoupeSignale = new Set();
+function avertirWebrtcCoupe(peer) {
+    if (webrtcCoupeSignale.has(peer))
+        return;
+    webrtcCoupeSignale.add(peer);
+    notifier("📵 " +
+        memberName(peer) +
+        " envoie de la vidéo WebRTC (caméra, ou écran sans le partage natif). WebRTC est coupé chez toi : son flux n'apparaîtra pas. Réglages → « Vidéo WebRTC » pour l'activer, ou demande-lui d'utiliser le partage natif.");
+}
+/** Couche 1 : l'utilisateur vient de couper WebRTC. Arrête la caméra et un partage d'écran
+ *  WebRTC (avec la capture native de son son), ferme toutes les RTCPeerConnection. Le partage
+ *  natif et sa réception continuent. */
+export function couperWebrtc() {
+    stopCam();
+    if (S.localScreen)
+        stopScreen();
+    Object.keys(S.pcs).forEach((peer) => {
+        try {
+            S.pcs[peer].pc.close();
+        }
+        catch {
+            /* fermeture best-effort : le pc est retiré juste après */
+        }
+        dropPeerTiles(peer);
+        delete S.pcs[peer];
+    });
+}
+/** Couche 8 : « N'accepter que mes amis appairés » vient de fermer les liens de `codes`. La vidéo WebRTC ne
+ *  passe pas par le tunnel et leur survivrait : ferme la leur, et celle d'un pair qui n'avait déjà plus de
+ *  lien (appairé, il la retrouve quand son lien revient). */
+export function couperWebrtcSansLien(codes) {
+    for (const peer of Object.keys(S.pcs)) {
+        if (S.meshOnline.has(peer) && !codes.includes(peer))
+            continue;
+        S.pcs[peer].pc.close();
+        dropPeerTiles(peer);
+        delete S.pcs[peer];
+    }
 }
 function stopVideo() {
     stopCam();
@@ -1605,7 +1796,7 @@ function stopVideo() {
 // par pair (aucun MediaStream local, donc pas d'aperçu). Réception : les images
 // arrivent par UN canal binaire Tauri (video_receive_attach) sous la forme
 // [u8 peer_len][peer][u8 flags bit0=key][u64 frame_id][H.264 Annex-B], décodées par
-// WebCodecs et dessinées dans une vignette à canvas. Activation : Réglages → 🧪.
+// WebCodecs et dessinées dans une vignette à canvas. C'est le chemin par défaut (politique-video.ts).
 const NATIVE_KEY = "_natscr"; // suffixe de clé de vignette (préfixé par le code du pair)
 const nativeRx = {};
 const utf8 = new TextDecoder();
@@ -1840,7 +2031,24 @@ function handleNativeSignal(peer, nv) {
 function initNativeVideoRx() {
     try {
         const ch = new window.__TAURI__.core.Channel();
-        ch.onmessage = handleNativeFrame;
+        let derniereLigne = null;
+        ch.onmessage = (brute) => {
+            // Une exception ici figerait le canal (tauri 2.11 n'avance son compteur qu'APRÈS le rappel) :
+            // plus aucun partage natif ne s'afficherait, de personne, jusqu'au redémarrage.
+            try {
+                handleNativeFrame(brute);
+            }
+            catch (e) {
+                const maintenant = Date.now();
+                if (doitJournaliser(derniereLigne, maintenant)) {
+                    derniereLigne = maintenant;
+                    const code = codeDeTrame(brute);
+                    log("⚠️ Image du partage natif" + (code ? " de " + memberName(code) : "") + " ignorée (" + e +
+                        "). Si sa vignette reste figée, demande-lui d'arrêter puis de relancer son partage." +
+                        " Les erreurs suivantes ne sont écrites qu'une fois toutes les 30 s.");
+                }
+            }
+        };
         invoke("video_receive_attach", { channel: ch }).catch((e) => {
             log("⚠️ Réception vidéo native indisponible (" + e + ") — les partages natifs des autres ne s'afficheront pas.");
         });
@@ -1897,7 +2105,7 @@ const FPS_PRESETS = [
     { key: "30", label: "30 fps (moins de bande passante)", fps: 30 },
 ];
 function currentFps() {
-    const k = localStorage.getItem("ghostlink_stream_quality") || "60";
+    const k = stock.getItem("ghostlink_stream_quality") || "60";
     return FPS_PRESETS.find((q) => q.key === k) || FPS_PRESETS[0];
 }
 const RES_PRESETS = [
@@ -1906,7 +2114,7 @@ const RES_PRESETS = [
     { key: "720", label: "720p (moins de bande passante)", w: 1280, h: 720 },
 ];
 function currentRes() {
-    const k = localStorage.getItem("ghostlink_stream_res") || "native";
+    const k = stock.getItem("ghostlink_stream_res") || "native";
     return RES_PRESETS.find((r) => r.key === k) || RES_PRESETS[0];
 }
 // ----- Picker de partage natif (écran OU fenêtre), au clic sur 🖥️ -----
@@ -1937,7 +2145,7 @@ async function openNativePicker(g) {
             o.selected = true;
         qSel.appendChild(o);
     });
-    qSel.onchange = () => localStorage.setItem("ghostlink_stream_quality", qSel.value);
+    qSel.onchange = () => stock.setItem("ghostlink_stream_quality", qSel.value);
     const rSel = $("#nativePickerRes");
     rSel.replaceChildren();
     RES_PRESETS.forEach((r) => {
@@ -1948,7 +2156,7 @@ async function openNativePicker(g) {
             o.selected = true;
         rSel.appendChild(o);
     });
-    rSel.onchange = () => localStorage.setItem("ghostlink_stream_res", rSel.value);
+    rSel.onchange = () => stock.setItem("ghostlink_stream_res", rSel.value);
     const start = (t) => {
         closeNativePicker();
         void startScreenNative(g, t);
@@ -2001,7 +2209,9 @@ async function startScreenNative(g, target) {
             info = await invoke("video_share_start", args);
         }
         catch (e) {
-            log("🧪 Partage natif impossible : " + e + " — décoche « Partage d'écran natif » dans Réglages pour repasser en WebRTC.");
+            const t = texteEchecNatif(String(e), webrtcActif());
+            log(t);
+            notifier(t);
             return;
         }
         // L'init a pu durer plusieurs secondes : si l'appel s'est terminé PENDANT (même
@@ -2030,13 +2240,15 @@ async function startScreenNative(g, target) {
         // Écran demandé introuvable (débranché) : Rust a replié sur le principal — le dire
         // fort, c'est peut-être un écran privé diffusé.
         if (!isWindow && target.id && !info.monitorFound) {
-            log("⚠️ L'écran choisi est introuvable — c'est " + info.monitor + " (principal) qui est partagé.");
+            const t = "⚠️ L'écran choisi est introuvable — c'est " + info.monitor + " (principal) qui est partagé.";
+            log(t);
+            notifier(t);
         }
         // Son : pas d'audio navigateur ici — proposer le repli natif. Pour une FENÊTRE, on
         // ne capte que le son de SON process (pid) ; pour un écran, tout le son système.
         const wantNative = confirm(isWindow
-            ? "Partager aussi le SON de cette fenêtre ?\n\nghost link peut capter le son de CETTE application seulement. Le flux chiffré part vers les membres en ligne ; seuls ceux dans l'appel l'entendent.\n\nOK = capter le son de la fenêtre · Annuler = vidéo seule"
-            : "Partager aussi le SON ?\n\nghost link peut capter le son système en natif (TOUT le son du PC). Le flux chiffré part vers les membres en ligne ; seuls ceux dans l'appel l'entendent.\n\nOK = capter le son système · Annuler = vidéo seule");
+            ? "Partager aussi le SON de cette fenêtre ?\n\nghost link peut capter le son de CETTE application seulement. Le flux chiffré part vers les membres reliés à toi ; seuls ceux dans l'appel l'entendent.\n\nOK = capter le son de la fenêtre · Annuler = vidéo seule"
+            : "Partager aussi le SON ?\n\nghost link peut capter le son système en natif (TOUT le son du PC). Le flux chiffré part vers les membres reliés à toi ; seuls ceux dans l'appel l'entendent.\n\nOK = capter le son système · Annuler = vidéo seule");
         if (!wantNative || !S.localScreenNative)
             return;
         try {
@@ -2053,7 +2265,9 @@ async function startScreenNative(g, target) {
                 : "🔊 Son système capté en natif — les voix de l'appel sont exclues du flux (pas d'écho).");
         }
         catch (e) {
-            log("🔇 Son natif indisponible (" + e + ").");
+            const t = "🔇 Partage d'écran sans le son (" + e + ").";
+            log(t);
+            notifier(t);
         }
     }
     finally {
@@ -2078,25 +2292,40 @@ function codesDeRoster(csv) {
     }
     return [...vus];
 }
+/** Id de l'offre que la bannière montre, posé au moment où elle est peinte. */
+let gfileAffichee;
+/** Offres refusées d'office, jamais montrées (expéditeur hors de mes groupes) : leur fin ne va qu'au Journal. */
+const refuseesDOffice = new Set();
 /** Bannière d'offre de fichier de groupe : la PREMIÈRE offre en attente, sa destination,
  *  et combien d'autres attendent. Cachée quand la file est vide. */
 function paintGfileOffer() {
-    const o = S.gfileOffers[0];
+    const o = S.gfileOffers.tete();
+    gfileAffichee = o?.id;
     if (!o) {
         $("#gfileOfferBanner").classList.add("hidden");
         return;
     }
-    const reste = S.gfileOffers.length - 1;
+    const reste = S.gfileOffers.taille - 1;
     $("#gfileOfferText").textContent =
         "📥 (groupe) « " + o.name + " » (" + fmt(o.size) + ") de " + memberName(o.from || "") +
             (o.dir ? " → " + o.dir : "") + " — accepter ?" + (reste ? " (+" + reste + " en attente)" : "");
     $("#gfileOfferBanner").classList.remove("hidden");
 }
+/** Répond à l'offre affichée, et à elle seule (voir consentement-logique.ts). */
 function answerGfileOffer(accept) {
-    const o = S.gfileOffers.shift();
-    if (o)
-        invoke("respond_gfile", { id: o.id, accept }).catch((e) => log("Réponse à l'offre de fichier : " + e));
+    const p = S.gfileOffers.prendre(gfileAffichee, Date.now());
+    if (!p.ok) {
+        notifier(texteClicRefuse(p.raison));
+        paintGfileOffer();
+        return false;
+    }
+    invoke("respond_gfile", { id: p.item.id, accept }).catch((e) => {
+        const t = "⚠️ Réponse à l'offre de fichier non transmise : " + e;
+        log(t);
+        notifier(t);
+    });
     paintGfileOffer();
+    return true;
 }
 export function initGroups() {
     initNativeVideoRx();
@@ -2107,7 +2336,9 @@ export function initGroups() {
         if (!e.payload || e.payload.scope !== "group" || !S.inGroupCall)
             return;
         stopGroupCall();
-        log("🎧 Appel de groupe coupé : " + e.payload.reason + " — rebranche le périphérique puis rejoins l'appel.");
+        const t = "🎧 Appel de groupe coupé : " + e.payload.reason + " — rebranche le périphérique puis rejoins l'appel.";
+        log(t);
+        notifier(t);
     });
     // L'émetteur natif s'est arrêté sur une ERREUR (encodeur, GPU…) — pas via stop().
     // Pas de garde sur S.localScreenNative : une erreur immédiate peut arriver AVANT
@@ -2115,7 +2346,9 @@ export function initGroups() {
     listen("ghost-video-ended", (e) => {
         const p = e.payload || {};
         nativeShareEpoch += 1; // invalide aussi une init encore en vol (état fantôme)
-        log("⚠️ Partage natif interrompu : " + (p.reason || "erreur d'encodage"));
+        const t = "⚠️ Partage natif interrompu : " + (p.reason || "erreur d'encodage");
+        log(t);
+        notifier(t);
         if (S.localScreenNative)
             stopScreen();
     });
@@ -2201,7 +2434,7 @@ export function initGroups() {
             addPInv(code, id, name, fullCsv);
             invoke("send_ginvite", { member: code, gid: id, name, members: fullCsv }).catch(() => { });
         });
-        log("Groupe « " + name + " » créé — invitations envoyées (et mises en attente pour les membres hors ligne).");
+        log("Groupe « " + name + " » créé — invitations envoyées (et mises en attente pour les membres pas encore reliés).");
         openGroup(id, true); // skipDial : send_ginvite a déjà connecté les membres en ligne
     };
     $("#btnCloseGroup").onclick = closeGroup;
@@ -2230,11 +2463,11 @@ export function initGroups() {
         addMembersToGroup(g, sel);
         $("#addMembersPanel").classList.add("hidden");
     };
-    $("#btnGroupSend").onclick = sendGroupMsg;
+    $("#btnGroupSend").onclick = () => void sendGroupMsg();
     $("#groupChatInput").onkeydown = (e) => {
         if (e.key === "Enter") {
             e.preventDefault();
-            sendGroupMsg();
+            void sendGroupMsg();
         }
     };
     $("#btnGroupChatImg").onclick = pickAndSendImageGroup;
@@ -2320,7 +2553,8 @@ export function initGroups() {
             return;
         const path = $("#groupFilePath").value.trim();
         if (!path) {
-            log("Colle le chemin d'un fichier à envoyer.");
+            log(INVITE_CHOIX);
+            notifier(INVITE_CHOIX);
             return;
         }
         invoke("send_gfile", { members: g.members, path })
@@ -2328,10 +2562,22 @@ export function initGroups() {
             // « proposé » et non « envoyé » : chaque membre doit encore l'accepter. Le résultat
             // par membre arrive par ghost-gsend-result (avant : jeté côté Rust, donc un envoi
             // refusé par tous s'affichait quand même comme réussi).
-            log("📎 Fichier proposé à " + n + " membre(s) en ligne.");
-            $("#groupFilePath").value = "";
+            log("📎 Fichier proposé à " + n + " membre(s) relié(s).");
+            afficherFichier("#groupFilePath", "");
         })
-            .catch((e) => log("Fichier groupe : " + e));
+            .catch((e) => {
+            // Refus (fichier ni choisi ni glissé…) : visible, pas seulement dans le Journal.
+            log("Fichier groupe : " + e);
+            notifier("📎 Envoi de « " + baseName(path) + " » au groupe impossible : " + e);
+        });
+    };
+    // Sélecteur natif : seul un fichier choisi ou glissé peut partir (plus de chemin tapé ou collé).
+    $("#btnGroupChooseFile").onclick = async () => {
+        const p = await choisirFichier();
+        if (!p)
+            return;
+        afficherFichier("#groupFilePath", p);
+        log("📎 « " + baseName(p) + " » prêt pour le groupe — clique « 📎 Envoyer ».");
     };
     // Réessai doux des invitations encore en attente (membres hors ligne à la création).
     // DURCISSEMENT : retirer l'entrée APRÈS un envoi réussi, comme le fait déjà flushPInv.
@@ -2369,12 +2615,7 @@ export function initGroups() {
                         .then((n) => {
                         if (!n)
                             return;
-                        // Le mixeur repart à 100 % pour un pair (re)rattaché : re-pousser SES volumes
-                        // persistés (même raison que le re-push après group_call_start).
-                        const v = S.groupGains[peer];
-                        if (v != null && v !== 100)
-                            invoke("group_call_volume", { peer, vol: v / 100 }).catch(() => { });
-                        applyStreamGain(peer);
+                        repousserGains(peer);
                         log("🔊 " + memberName(peer) + " rattaché à l'appel en cours.");
                     })
                         .catch((err) => log("Appel groupe : rattachement de " + memberName(peer) + " impossible (" + err + ")."));
@@ -2434,6 +2675,7 @@ export function initGroups() {
         // afficher un message non attribué que perdre tout le chat.
         if (p.from && !g.members.includes(p.from) && p.from !== S.myCode)
             return;
+        couvrirGroupe(g.members);
         pushGroupMsg(p.group, p.author || "", p.text || "", "them", p.from);
     });
     listen("ghost-gchat-img", (e) => {
@@ -2450,6 +2692,7 @@ export function initGroups() {
         // coûteux des deux — une image force un décodage bitmap, pas seulement un nœud texte.
         if (p.from && !g.members.includes(p.from) && p.from !== S.myCode)
             return;
+        couvrirGroupe(g.members);
         // Contrairement au texte (pushGroupMsg), les images ne sont pas conservées
         // dans S.groupMsgs (pas d'historique par groupe) : on ne rend que si CE
         // groupe est actuellement ouvert, sinon l'image apparaîtrait à tort dans
@@ -2466,15 +2709,22 @@ export function initGroups() {
     });
     listen("ghost-ginvite", (e) => {
         const p = e.payload || {};
+        // Le gid devient une clé de dictionnaire (S.groupMsgs, S.unread, ghostlink_kicked…) : un
+        // « __proto__ » ou « constructor » envoyé par un pair y désignerait le prototype. Refus à
+        // l'entrée, dit dans le journal (pas de bannière : un pair pourrait sinon en inonder l'écran).
+        if (!gidRecevable(p.id)) {
+            log("⛔ Invitation de groupe ignorée : identifiant de groupe invalide.");
+            return;
+        }
         // BUG-1 : ignorer les ré-envois pour un groupe déjà rejoint ou déjà refusé.
         if (loadGroups().some((x) => x.id === p.id))
             return;
         if (p.id && declinedGroups().includes(p.id))
             return;
         const full = codesDeRoster(p.members);
-        S.pendingInvite = { id: p.id, name: p.name || "Groupe", full };
+        S.pendingInvite = { id: p.id, name: nomDeGroupe(p.name), full };
         $("#groupInviteText").textContent =
-            '👪 Invitation au groupe « ' + (p.name || "?") + " » (" + full.length + " membres).";
+            '👪 Invitation au groupe « ' + S.pendingInvite.name + " » (" + full.length + " membres).";
         // Ne sonner qu'UNE fois par groupe et par session. Dédup volontairement EN MÉMOIRE et
         // non persistée : la bannière, elle, doit rester ré-affichable après un redémarrage
         // (S.pendingInvite est perdu au démarrage), sinon une invitation non traitée serait
@@ -2542,6 +2792,13 @@ export function initGroups() {
     listen("ghost-voice-presence", (e) => {
         const p = e.payload || {};
         if (!p.group || !p.code)
+            return;
+        // Seulement pour un de MES groupes, et d'un de ses membres : un gid quelconque (« __proto__ »
+        // compris) servait de clé à S.voicePresence, et l'écriture suivante polluait Object.prototype.
+        if (!gidRecevable(p.group))
+            return;
+        const grp = loadGroups().find((x) => x.id === p.group);
+        if (!grp || !grp.members.includes(p.code))
             return;
         const g = (S.voicePresence[p.group] = S.voicePresence[p.group] || {});
         if (p.inCall)
@@ -2628,6 +2885,12 @@ export function initGroups() {
         // confidentialité, qui ne couvre que l'ÉMISSION.
         if (!nativePeerAllowed(peer))
             return;
+        // Couche 1 : WebRTC coupé → aucune RTCPeerConnection, quoi que le pair envoie. On dit une fois
+        // par pair POURQUOI son flux n'apparaît pas (leçon 7 : pas de chemin muet).
+        if (!webrtcActif()) {
+            avertirWebrtcCoupe(peer);
+            return;
+        }
         // Une candidate ICE tardive (après stopVideo) ne doit pas RESSUSCITER un pc supprimé :
         // n'ouvrir un pc que sur une description ; une candidate sans pc existant est ignorée.
         if (msg.candidate && !S.pcs[peer])
@@ -2680,6 +2943,7 @@ export function initGroups() {
         // Le CHEMIN est affiché (le 1-à-1 le montrait déjà) : sans lui, l'utilisateur ne savait
         // pas où chercher le fichier qu'il venait d'accepter.
         log("✅ Reçu (groupe) : " + (p.name || "") + (p.from ? " de " + memberName(p.from) : "") + (p.path ? " → " + p.path : ""));
+        avertirDuFichierRecu(p.name || "", p);
         // Grosse image (> 5 Mo, repli fichier d'une image glissée) : aperçu dans la conversation.
         // net.rs émet bien `path` — un ancien commentaire affirmait le contraire, d'après un type
         // qui l'omettait. LIMITE : le protocole GKIND_GFILE ne porte pas le groupe ; on n'affiche
@@ -2693,7 +2957,8 @@ export function initGroups() {
             .then((buf) => {
             if (S.openGroupId !== g.id)
                 return; // groupe changé pendant la lecture
-            addImgBubble($("#groupChatLog"), URL.createObjectURL(new Blob([versOctets(buf)], { type: mime })), "them", memberName(from), from);
+            const octets = versOctets(buf); // ré-encodé par Rust : type lu dans les octets
+            addImgBubble($("#groupChatLog"), URL.createObjectURL(new Blob([octets], { type: mimeDepuisOctets(octets) || mime })), "them", memberName(from), from);
         })
             .catch((err) => log("Aperçu de l'image impossible (" + err + ") — le fichier est bien reçu : " + (p.path || "")));
     });
@@ -2706,42 +2971,78 @@ export function initGroups() {
         // (applyKick ne touche pas Settings.friends). Un fichier « de groupe » n'est légitime
         // que venant d'un membre d'au moins un de mes groupes — le protocole ne dit pas lequel.
         if (!loadGroups().some((g) => g.members.includes(from))) {
+            refuseesDOffice.add(p.id);
             invoke("respond_gfile", { id: p.id, accept: false }).catch(() => { });
             log("⛔ Fichier « " + (p.name || "") + " » refusé : " + memberName(from) + " n'est membre d'aucun de tes groupes.");
             return;
         }
         // File d'attente : avant, une deuxième offre REFUSAIT la première en silence — ni
         // l'utilisateur ni l'expéditeur n'en savaient rien.
-        S.gfileOffers.push({ id: p.id, name: p.name || "fichier", size: p.size || 0, dir: p.dir, from });
+        S.gfileOffers.ajouter({ id: p.id, name: p.name || "fichier", size: p.size || 0, dir: p.dir, from }, Date.now());
         paintGfileOffer();
     });
     $("#btnGfileAccept").onclick = () => answerGfileOffer(true);
     $("#btnGfileReject").onclick = () => {
-        answerGfileOffer(false);
-        log("Fichier de groupe refusé.");
+        if (answerGfileOffer(false))
+            log("Fichier de groupe refusé.");
+    };
+    // Avis d'auto-exclusion : partir, ou garder le groupe.
+    $("#btnKickAvisQuitter").onclick = () => {
+        const p = avisFile.verifier(avisAffiche, Date.now());
+        if (!p.ok) {
+            notifier(texteClicRefuse(p.raison));
+            peindreAvisExclusion();
+            return;
+        }
+        const g = loadGroups().find((x) => x.id === p.item.gid);
+        oublierAvisExclusion(p.item.gid);
+        if (!g) {
+            log("Le groupe « " + p.item.name + " » n'existe déjà plus chez toi.");
+            return;
+        }
+        quitterGroupe(g);
+        log("🚪 Tu as quitté le groupe « " + g.name + " ».");
+    };
+    $("#btnKickAvisRester").onclick = () => {
+        if (avisAffiche !== undefined)
+            avisFile.retirer(avisAffiche, Date.now());
+        peindreAvisExclusion();
     };
     listen("ghost-grecv-rejected", (e) => {
-        const p = e.payload || {};
-        // Refus ou expiration (120 s) : retirer l'offre de la file.
-        if (p.id != null) {
-            S.gfileOffers = S.gfileOffers.filter((o) => o.id !== p.id);
-            paintGfileOffer();
+        const p = e.payload;
+        // Refus, délai écoulé (120 s), envoi annulé ou liaison coupée : retirer l'offre de la file.
+        S.gfileOffers.retirer(p.id, Date.now());
+        paintGfileOffer();
+        const jamaisMontree = refuseesDOffice.delete(p.id);
+        if (p.refusee || jamaisMontree) {
+            log("Fichier de groupe refusé : " + p.name);
+            return;
         }
-        log("Fichier de groupe refusé : " + (p.name || ""));
+        log("⌛ « " + p.name + " » n'attend plus de réponse.");
+        const t = texteOffrePerdue(memberName(p.from));
+        log(t);
+        notifier(t);
     });
     // Résultat, membre par membre, d'un fichier de groupe que J'ENVOIE (le Rust jetait ce
-    // résultat : un fichier refusé par tous s'affichait quand même « envoyé »).
+    // résultat : un fichier refusé par tous s'affichait quand même « envoyé »). Un échec n'arrête pas
+    // l'envoi aux autres ; une seule notice les nomme tous.
     listen("ghost-gsend-result", (e) => {
         const p = e.payload;
         if (!p)
             return;
-        if (p.ok)
+        if (p.ok) {
             log("📤 « " + p.name + " » envoyé à " + memberName(p.peer) + ".");
-        else
-            log("⛔ « " + p.name + " » non reçu par " + memberName(p.peer) + " : " + (p.error || "échec") + ".");
+            return;
+        }
+        const raison = p.error || "échec";
+        log("⛔ « " + p.name + " » non reçu par " + memberName(p.peer) + " : " + raison + ".");
+        notifierSuite("📎 « " + p.name + " » non reçu par ", memberName(p.peer) + " (" + raison + ")");
     });
+    // Toute réception acceptée qui finit sans fichier : côté groupe, Rust n'a qu'un événement, et `raison` dit pourquoi.
     listen("ghost-grecv-corrupt", (e) => {
-        const p = e.payload || {};
-        log("⚠️ Fichier de groupe corrompu (intégrité invalide) — rejeté : " + (p.name || ""));
+        const p = e.payload;
+        const t = texteReceptionArretee(p.name, p.raison, memberName(p.from));
+        log(t);
+        notifier(t);
     });
 }

@@ -1,8 +1,15 @@
-// État partagé + couche de données (localStorage). Ce module n'importe AUCUN
+// État partagé + couche de données (`stock` : carnet du coffre ou stockage local, voir
+// stockage.ts). Ce module n'importe AUCUN
 // module de domaine → il est la base du graphe (pas de cycle d'imports).
 
 import { invoke } from "./tauri.js";
-import { shortId, clampLabel } from "./dom.js";
+import { stock } from "./stockage.js";
+import type { Instant } from "./ephemere.js";
+import { configIce, partageNatifVoulu, webrtcActif as webrtcPermis } from "./politique-video.js";
+import { shortId, notifier } from "./dom.js";
+import { clampLabel, nomDeGroupe } from "./libelle.js";
+import { FileConsentement } from "./consentement-logique.js";
+import type { StatutMasque } from "./masque-logique.js";
 
 export interface Friend {
   name: string;
@@ -29,6 +36,10 @@ export interface GroupMsg {
   from?: string;
   text: string;
   who: string;
+  /** Instant de réception ou d'envoi (messages éphémères, couche 7) : rejoué tel quel. */
+  t?: Instant;
+  /** Pour un message envoyé : qui ne l'a pas reçu (diffusion-logique.ts). */
+  note?: string;
 }
 /** Une offre de fichier entrante en attente de réponse (1-à-1 ou groupe). */
 export interface FileOffer {
@@ -52,16 +63,19 @@ export const GDECL = "ghostlink_declined"; // ids de groupes refusés
 export const ALIASKEY = "ghostlink_aliases"; // code → surnom LOCAL choisi par moi
 export const GAINKEY = "ghostlink_gains"; // code → gain voix en % (0..200)
 export const SGAINKEY = "ghostlink_sgains"; // code → gain du son d'écran en % (0..200)
-/** Config ICE pour la vidéo. Réglage utilisateur 'ghostlink_ice' : URL STUN/TURN,
- *  ou vide = LAN uniquement (aucun tiers contacté). Défaut = STUN Google. */
+/** Config ICE pour la vidéo WebRTC : le serveur STUN/TURN saisi dans les Réglages
+ *  ('ghostlink_ice'), sinon aucun, réseau local seul (couche 1 : plus de STUN Google par défaut). */
 export function iceConfig(): RTCConfiguration {
-  const v = (localStorage.getItem("ghostlink_ice") ?? "stun:stun.l.google.com:19302").trim();
-  return v ? { iceServers: [{ urls: v }] } : { iceServers: [] };
+  return configIce(stock);
 }
-/** Partage d'écran NATIF (expérimental) : capture+H.264 côté Rust, flux iroh —
- *  pas de WebRTC/STUN pour l'écran. Réglages → case « Partage d'écran natif ». */
+/** Partage d'écran NATIF : capture + H.264 côté Rust, flux iroh, sans WebRTC ni STUN. Le défaut
+ *  depuis la couche 1, forcé tant que WebRTC est coupé (voir politique-video.ts). */
 export function nativeVideoWanted(): boolean {
-  return localStorage.getItem("ghostlink_native_video") === "1";
+  return partageNatifVoulu(stock);
+}
+/** WebRTC (caméra ; écran si le natif est décoché) : coupé tant que les Réglages ne l'activent pas. */
+export function webrtcActif(): boolean {
+  return webrtcPermis(stock);
 }
 
 // Tout l'état mutable de l'app, regroupé (les modules font S.xxx).
@@ -69,6 +83,10 @@ export const S = {
   myCode: "",
   currentPeer: null as string | null,
   presence: {} as Record<string, string>,
+  /** Instant (ms, horloge murale) de la dernière vérification de présence de chaque ami. */
+  presenceVue: {} as Record<string, number>,
+  /** Couche 6 : sondes de présence automatiques (réglage Rust, coupé par défaut). */
+  sondesAuto: false,
   fpCache: {} as Record<string, string>,
   presenceBusy: false,
   // demandes d'ami
@@ -88,9 +106,8 @@ export const S = {
   // Offres de fichier en ATTENTE, dans l'ordre d'arrivée (la bannière montre la première).
   // Avant : un seul id, écrasé par l'offre suivante — la précédente restait sans réponse
   // (1-à-1 : l'expéditeur attendait 120 s) ou était refusée en silence (groupe).
-  fileOffers: [] as FileOffer[],
-  // session / connexion entrante
-  incomingId: null as number | null,
+  // Un clic ne répond qu'à l'offre affichée (voir consentement-logique.ts).
+  fileOffers: new FileConsentement<FileOffer>(),
   // vocal 1-à-1
   voiceTesting: false,
   inCall: false,
@@ -121,7 +138,7 @@ export const S = {
   // beacon ~1 Hz) — même hors appel. gid → (code → lastSeenMs). Pilote `.inbooth`
   // (pastille statique), SÉPARÉE de `.incall`/`.speaking` ci-dessus.
   voicePresence: {} as Record<string, Record<string, number>>,
-  gfileOffers: [] as FileOffer[],
+  gfileOffers: new FileConsentement<FileOffer>(),
   // vidéo (WebRTC)
   localCam: null as MediaStream | null,
   localScreen: null as MediaStream | null,
@@ -129,7 +146,7 @@ export const S = {
   // vidéo NATIVE (video.rs) : partage d'écran en cours, sans MediaStream local.
   localScreenNative: false,
   // Non-lu : compteurs PAR GROUPE + session 1-à-1, et focus de la fenêtre.
-  // JAMAIS stockés dans le DOM : renderGroups vide #groupList en innerHTML et
+  // JAMAIS stockés dans le DOM : renderGroups vide #groupList (replaceChildren) et
   // refreshGroupCounts le re-rend à CHAQUE ghost-mesh-up/down — une pastille peinte
   // dans le DOM disparaîtrait au premier changement de présence.
   unread: {} as Record<string, number>,
@@ -139,30 +156,36 @@ export const S = {
   // #groupMembers que refreshGroupCounts peut re-rendre à tout instant : l'état ne peut
   // donc PAS vivre dans le DOM, sinon un simple changement de présence détruit la saisie.
   editingAlias: null as string | null,
+  // Couche 5 : statut du masque jetable de chaque ami (masque.ts, rafraichirMasques). Jamais enregistré.
+  masques: {} as Record<string, { statut: StatutMasque; exiger: boolean }>,
+  // Un ami au moins avec un masque où Rust protège ou refuse le texte (compteCommeMasque).
+  aDesMasques: false,
 };
 
 export function loadFriends(): Friend[] {
   try {
-    return (JSON.parse(localStorage.getItem(FKEY) || "") as Friend[]) || [];
+    return (JSON.parse(stock.getItem(FKEY) || "") as Friend[]) || [];
   } catch {
     return [];
   }
 }
 export function saveFriends(a: Friend[]): void {
-  localStorage.setItem(FKEY, JSON.stringify(a));
+  stock.setItem(FKEY, JSON.stringify(a));
 }
+/** Les noms sont nettoyés ici aussi : une version d'avant gardait tel quel celui d'une invitation. */
 export function loadGroups(): Group[] {
   try {
-    return (JSON.parse(localStorage.getItem(GKEY) || "") as Group[]) || [];
+    const a = (JSON.parse(stock.getItem(GKEY) || "") as (Group | null)[]) || [];
+    return a.flatMap((g) => (g ? [{ ...g, name: nomDeGroupe(g.name) }] : []));
   } catch {
     return [];
   }
 }
 export function saveGroups(a: Group[]): void {
-  localStorage.setItem(GKEY, JSON.stringify(a));
+  stock.setItem(GKEY, JSON.stringify(a));
 }
 export function myName(): string {
-  return (localStorage.getItem("ghostlink_name") || "").trim();
+  return (stock.getItem("ghostlink_name") || "").trim();
 }
 // SEC-5 : ne composer (dial) automatiquement que des membres qui sont MES amis (et pas moi).
 export function friendsOnly(members: string[]): string[] {
@@ -171,7 +194,7 @@ export function friendsOnly(members: string[]): string[] {
 }
 export function pushFriendsToBackend(): void {
   const codes = loadFriends().map((f) => f.code);
-  invoke("set_friends", { codes }).catch(() => {});
+  invoke("set_friends", { codes }).catch((e) => notifier("⚠️ " + e));
 }
 
 /** Au DÉMARRAGE seulement. Avant, on poussait la liste du stockage local même quand elle
@@ -180,7 +203,7 @@ export function pushFriendsToBackend(): void {
  *  survivaient, la liste d'amis persistée côté Rust était remplacée par « vide » — audit 2026-11. */
 export function pushFriendsAuDemarrage(): void {
   try {
-    if (localStorage.getItem(FKEY) === null) return;
+    if (stock.getItem(FKEY) === null) return;
   } catch {
     return;
   }
@@ -210,7 +233,7 @@ export function persistKey(code: string): string | null {
 const ALIAS_MAX = 256;
 export function loadAliases(): Record<string, string> {
   try {
-    return (JSON.parse(localStorage.getItem(ALIASKEY) || "{}") as Record<string, string>) || {};
+    return (JSON.parse(stock.getItem(ALIASKEY) || "{}") as Record<string, string>) || {};
   } catch {
     return {};
   }
@@ -225,7 +248,12 @@ export function setAlias(code: string, name: string): void {
   else delete m[key];
   const keys = Object.keys(m);
   if (keys.length > ALIAS_MAX) for (const k of keys.slice(0, keys.length - ALIAS_MAX)) delete m[k];
-  localStorage.setItem(ALIASKEY, JSON.stringify(m));
+  stock.setItem(ALIASKEY, JSON.stringify(m));
+}
+
+/** Le nom enregistré d'un ami. Il a pu arriver avec sa demande, et une version d'avant le gardait tel quel. */
+function nomAmi(code: string): string {
+  return clampLabel(loadFriends().find((x) => x.code === code)?.name);
 }
 
 /** LE résolveur. Échelle, sémantique « vide ⇒ on descend d'un cran » (donc `||`, pas
@@ -239,15 +267,7 @@ export function setAlias(code: string, name: string): void {
  *  afficher en hexadécimal serait une régression par rapport à aujourd'hui. L'appelant
  *  marque ce cas avec la classe .unverified (cf. isDeclaredLabel). */
 export function memberName(code: string, declared?: string): string {
-  const al = loadAliases()[code];
-  if (al) return al;
-  const f = loadFriends().find((x) => x.code === code);
-  if (f && f.name) return f.name;
-  const d = clampLabel(declared);
-  if (d) return d;
-  const fp = S.fpCache[code];
-  if (fp) return fp;
-  return shortId(code);
+  return loadAliases()[code] || nomAmi(code) || clampLabel(declared) || S.fpCache[code] || shortId(code);
 }
 
 /** Vrai si le libellé affiché vient du nom AUTO-DÉCLARÉ du pair (donc non vérifiable).
@@ -255,10 +275,7 @@ export function memberName(code: string, declared?: string): string {
  *  confiance aux noms et le surnom perd sa valeur anti-usurpation : rien ne garantit
  *  l'unicité d'un nom déclaré, et deux pairs peuvent afficher le même. */
 export function isDeclaredLabel(code: string, declared?: string): boolean {
-  if (loadAliases()[code]) return false;
-  const f = loadFriends().find((x) => x.code === code);
-  if (f && f.name) return false;
-  return !!clampLabel(declared);
+  return !loadAliases()[code] && !nomAmi(code) && !!clampLabel(declared);
 }
 
 // Empreintes en vol / déjà échouées : ensureFpLabel est appelée DEPUIS un rendu et
@@ -283,8 +300,7 @@ export function fpLabel(full: string): string {
 
 export async function ensureFpLabel(code: string, after?: () => void): Promise<void> {
   if (!code || S.fpCache[code] || fpInFlight.has(code) || fpFailed.has(code)) return;
-  if (loadAliases()[code]) return;
-  if (loadFriends().some((x) => x.code === code && x.name)) return;
+  if (loadAliases()[code] || nomAmi(code)) return;
   fpInFlight.add(code);
   try {
     S.fpCache[code] = fpLabel(await invoke("fingerprint", { code }));
@@ -298,7 +314,7 @@ export async function ensureFpLabel(code: string, after?: () => void): Promise<v
 
 /** Applique un renommage à TOUT ce qui est déjà à l'écran, EN PLACE.
  *  On ne peut PAS re-rendre les journaux de chat pour ça : renderGroupMsgs fait
- *  clearImgBlobs + innerHTML="" et ne rejoue que S.groupMsgs, qui ne contient AUCUNE
+ *  clearImgBlobs + replaceChildren() et ne rejoue que S.groupMsgs, qui ne contient AUCUNE
  *  image — toutes les images affichées seraient détruites et leurs blob: révoqués. Et le
  *  chat 1-à-1 n'a même aucun tampon (append-only, vidé à la déconnexion). D'où
  *  l'estampille data-from posée à l'insertion de chaque étiquette d'auteur.
@@ -321,7 +337,7 @@ export function relabelPeer(code: string): void {
 function loadPctMap(key: string): Record<string, number> {
   const out: Record<string, number> = {};
   try {
-    const m = (JSON.parse(localStorage.getItem(key) || "{}") as Record<string, unknown>) || {};
+    const m = (JSON.parse(stock.getItem(key) || "{}") as Record<string, unknown>) || {};
     for (const c of Object.keys(m)) {
       const n = Number(m[c]);
       if (Number.isFinite(n)) out[c] = Math.max(0, Math.min(200, Math.round(n)));
@@ -340,7 +356,7 @@ function savePctMap(key: string, m: Record<string, number>): void {
   for (const g of loadGroups()) for (const c of g.members) keep.add(c);
   const out: Record<string, number> = {};
   for (const c of Object.keys(m)) if (keep.has(c) && m[c] !== 100) out[c] = m[c];
-  localStorage.setItem(key, JSON.stringify(out));
+  stock.setItem(key, JSON.stringify(out));
 }
 export function saveGains(): void {
   savePctMap(GAINKEY, S.groupGains);
@@ -354,11 +370,14 @@ export function saveSGains(): void {
 export function resetGains(): void {
   S.groupGains = {};
   S.screenGains = {};
-  localStorage.removeItem(GAINKEY);
-  localStorage.removeItem(SGAINKEY);
+  stock.removeItem(GAINKEY);
+  stock.removeItem(SGAINKEY);
 }
 
-// Hydratation des gains persistés. Placée en fin de module : loadPctMap et S doivent
-// tous deux être définis, et les valeurs à 100 % ne sont pas stockées (défaut implicite).
-S.groupGains = loadPctMap(GAINKEY);
-S.screenGains = loadPctMap(SGAINKEY);
+/** Relit les volumes enregistrés, une fois le stockage PRÉPARÉ (main.ts). Au chargement du module,
+ *  `stock` ne rend encore rien de sensible : tout repartirait à 100 %, et le premier curseur bougé
+ *  effacerait les réglages des autres pairs. Une valeur à 100 % n'est pas stockée (défaut implicite). */
+export function chargerVolumes(): void {
+  S.groupGains = loadPctMap(GAINKEY);
+  S.screenGains = loadPctMap(SGAINKEY);
+}

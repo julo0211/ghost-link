@@ -1,8 +1,14 @@
 // Carnet d'amis : rendu, présence, empreintes, demandes d'ami mutuelles.
 import { invoke, listen } from "./tauri.js";
-import { $, log, shortId, playPing } from "./dom.js";
+import { stock } from "./stockage.js";
+import { $, el, log, notifier, shortId, playPing } from "./dom.js";
+import { clampLabel } from "./libelle.js";
 import { S, loadFriends, saveFriends, pushFriendsToBackend, PINV, myName, memberName, ensureFpLabel, fpLabel, loadAliases, setAlias, relabelPeer, } from "./state.js";
 import { showTab } from "./session.js";
+import { presencesPerimees, libellePresence } from "./presence-logique.js";
+import { badgeSecurite, ouvrirAppairage, rafraichirStatuts } from "./securite.js";
+import { ouvrirMasque, rafraichirMasques } from "./masque.js";
+import { TEXTES, libelleMasque } from "./masque-logique.js";
 /** Édition EN LIGNE d'un surnom local : le libellé devient un <input>. Entrée valide,
  *  Échap annule, la perte de focus valide.
  *  S.editingAlias porte le code en cours d'édition : la puce de membre de groupe vit dans
@@ -54,9 +60,9 @@ export function startAliasEdit(host, code, after) {
 export function renderFriends() {
     const a = loadFriends();
     const box = $("#friendsList");
-    box.innerHTML = "";
+    box.replaceChildren();
     if (!a.length) {
-        box.innerHTML = '<div class="empty">Aucun ami enregistré.</div>';
+        box.replaceChildren(el("div", "empty", "Aucun ami enregistré."));
         return;
     }
     a.forEach((f) => {
@@ -65,17 +71,30 @@ export function renderFriends() {
         d.className = "item";
         const st = S.presence[f.code];
         const pcls = st ? "pdot " + st : "pdot";
-        const ptitle = st === "online" ? "en ligne" : st === "checking" ? "vérification…" : "hors ligne";
-        d.innerHTML =
-            '<span class="' +
-                pcls +
-                '" title="' +
-                ptitle +
-                '"></span><span class="grow"></span><button class="iconx" data-act="ren" title="Renommer (surnom local)">✏️</button><button class="iconx" data-act="del" title="Retirer">✕</button>';
-        const nm = d.querySelector(".grow");
+        const ptitle = libellePresence(st);
+        const pdot = el("span", pcls);
+        pdot.title = ptitle;
+        const nm = el("span", "grow");
+        // Couche 5 : masque jetable du chat à deux (statut tenu par masque.ts).
+        const sm = S.masques[f.code];
+        const msq = el("button", "iconx", "🎭");
+        msq.dataset.act = "masque";
+        msq.title = sm ? libelleMasque(sm.statut) : TEXTES["bouton-ami"];
+        // Couche 8 : appairage en personne (code affiché d'un côté, tapé de l'autre).
+        const pair = el("button", "iconx", "🤝");
+        pair.dataset.act = "pair";
+        pair.title = "Appairer en personne";
+        const ren = el("button", "iconx", "✏️");
+        ren.dataset.act = "ren";
+        ren.title = "Renommer (surnom local)";
+        const del = el("button", "iconx", "✕");
+        del.dataset.act = "del";
+        del.title = "Retirer";
+        d.append(pdot, nm, msq, pair, ren, del);
         // memberName : surnom local d'abord, puis le nom enregistré. Ne PAS lire f.name
         // directement — le surnom serait invisible ici.
-        nm.textContent = memberName(f.code);
+        // Dans sa propre boîte : c'est le nom qui se coupe (« … »), jamais les badges qui le suivent.
+        nm.append(el("span", undefined, memberName(f.code)));
         nm.title = S.fpCache[f.code] || shortId(f.code);
         if (f.mutual) {
             const bg = document.createElement("span");
@@ -83,6 +102,20 @@ export function renderFriends() {
             bg.textContent = "✓";
             bg.title = "ami mutuel";
             nm.appendChild(bg);
+        }
+        // Couche 2 : appairé / épinglé / jamais vu / clé changée (statut tenu par securite.ts).
+        const sb = badgeSecurite(f.code);
+        if (sb)
+            nm.appendChild(sb);
+        if (sm && sm.statut === "complet") {
+            const mb = el("span", "sec-badge masque", "🎭");
+            mb.title = libelleMasque(sm.statut);
+            nm.appendChild(mb);
+        }
+        else if (sm && (sm.statut === "brule" || sm.statut === "inutilisable" || sm.statut === "inaccessible")) {
+            const mb = el("span", "sec-badge masque ko", "🎭⚠");
+            mb.title = libelleMasque(sm.statut);
+            nm.appendChild(mb);
         }
         // Clic = ouvrir l'écran de connexion AVEC le code pré-rempli (pas de connexion
         // instantanée) : l'utilisateur lance ensuite la connexion explicitement.
@@ -96,6 +129,14 @@ export function renderFriends() {
         d.querySelector('[data-act="del"]').onclick = (e) => {
             e.stopPropagation();
             removeFriend(f.code);
+        };
+        d.querySelector('[data-act="pair"]').onclick = (e) => {
+            e.stopPropagation();
+            ouvrirAppairage(f.code);
+        };
+        msq.onclick = (e) => {
+            e.stopPropagation();
+            ouvrirMasque(f.code);
         };
         // Le surnom vit dans une carte SÉPARÉE (ghostlink_aliases), pas dans Friend.name :
         // il doit survivre à removeFriend, à un kick, et au fait que saveMutual laisse un pair
@@ -123,6 +164,8 @@ function addFriend(name, code) {
     saveFriends(a);
     renderFriends();
     pushFriendsToBackend();
+    rafraichirStatuts();
+    void rafraichirMasques();
     return true;
 }
 function removeFriend(code) {
@@ -133,13 +176,16 @@ function removeFriend(code) {
     // rouvraient une connexion vers lui et lui renvoyaient l'identifiant et la liste du groupe
     // (audit 2026-11). Rust refuse désormais ce dial, mais autant ne plus réessayer.
     try {
-        const a = JSON.parse(localStorage.getItem(PINV) || "[]");
+        const a = JSON.parse(stock.getItem(PINV) || "[]");
         if (Array.isArray(a))
-            localStorage.setItem(PINV, JSON.stringify(a.filter((x) => x && x.member !== code)));
+            stock.setItem(PINV, JSON.stringify(a.filter((x) => x && x.member !== code)));
     }
     catch {
         /* stockage illisible : rien à purger */
     }
+    const acceptations = loadCodes(PENDING_FACCEPT);
+    if (acceptations.delete(code))
+        saveCodes(PENDING_FACCEPT, acceptations);
     renderFriends();
     pushFriendsToBackend();
 }
@@ -155,6 +201,19 @@ async function probeFriend(code) {
         online = false;
     }
     S.presence[code] = online ? "online" : "offline";
+    S.presenceVue[code] = Date.now();
+    renderFriends();
+}
+/** Couche 6 : sondes automatiques coupées, une présence vérifiée à la demande ne vaut qu'un instant
+ *  (`VALIDITE_PRESENCE_MS`). Passé ce délai la pastille redevient « non vérifiée ». */
+export function expirerPresences() {
+    const perimees = presencesPerimees(S.presenceVue, Date.now()).filter((c) => S.presence[c] !== "checking");
+    if (!perimees.length)
+        return;
+    for (const c of perimees) {
+        delete S.presence[c];
+        delete S.presenceVue[c];
+    }
     renderFriends();
 }
 // BUG-4 : sonder par petits lots (et non tous d'un coup) pour ne pas saturer l'endpoint au démarrage.
@@ -181,7 +240,7 @@ export async function loadFingerprints() {
         if (!S.fpCache[f.code]) {
             try {
                 // fpCache = ÉTIQUETTE (4 groupes). L'empreinte ENTIÈRE, celle qui sert à la
-                // vérification de vive voix, est affichée par showFp / #myFp.
+                // comparaison en personne, est affichée par showFp / #myFp.
                 S.fpCache[f.code] = fpLabel(await invoke("fingerprint", { code: f.code }));
                 changed = true;
             }
@@ -207,11 +266,11 @@ function saveMutual(code, name) {
     if (!code)
         return;
     const auto = "Ami " + String(code).slice(0, 8);
-    const label = name && name.trim() ? name.trim() : auto;
+    const nom = clampLabel(name);
     const a = loadFriends();
     let f = a.find((x) => x.code === code);
     if (!f) {
-        f = { name: label, code, mutual: true };
+        f = { name: nom || auto, code, mutual: true };
         a.push(f);
     }
     else {
@@ -219,44 +278,98 @@ function saveMutual(code, name) {
         // NE JAMAIS écraser le nom local d'un ami EXISTANT par un nom venu du réseau. Le code
         // d'une demande est auto-déclaré : un inconnu pouvait envoyer une demande portant le
         // code de Bob et le nom « Alice ». La bannière affichait « Bob veut t'ajouter » avec la
-        // VRAIE empreinte de Bob (la vérification de vive voix réussissait donc), et accepter
+        // VRAIE empreinte de Bob (la comparaison des empreintes réussissait donc), et accepter
         // renommait Bob en « Alice » partout. Seule l'étiquette automatique est remplaçable.
-        if ((!f.name || f.name === auto) && name && name.trim())
-            f.name = name.trim();
+        if ((!f.name || f.name === auto) && nom)
+            f.name = nom;
     }
     saveFriends(a);
     renderFriends();
     loadFingerprints();
     pushFriendsToBackend();
+    rafraichirStatuts();
+    void rafraichirMasques();
 }
 // #48 : trace des demandes d'ami SORTANTES en attente (codes) — pour que ghost-faccept
 // (déclenché par un pair qui accepte MA demande) ne puisse pas être détourné en FACCEPT
 // non sollicité forçant un ajout/écrasement d'ami. Persisté (une réponse peut arriver
 // après un redémarrage de l'app).
 const PENDING_FREQ_OUT = "ghostlink_pending_freq_out";
-function loadPendingFreqOut() {
+// Acceptations qui n'ont pas pu partir (codes permanents) : redites à la prochaine session avec ce code,
+// donc quand c'est nous qui appelons cet ami (lui, sans nous dans ses amis, compose depuis son code du
+// moment), et retirées seulement une fois parties.
+const PENDING_FACCEPT = "ghostlink_pending_faccept";
+function loadCodes(cle) {
     try {
-        return new Set(JSON.parse(localStorage.getItem(PENDING_FREQ_OUT) || "[]"));
+        return new Set(JSON.parse(stock.getItem(cle) || "[]"));
     }
     catch {
         return new Set();
     }
 }
-function savePendingFreqOut(s) {
-    localStorage.setItem(PENDING_FREQ_OUT, JSON.stringify([...s]));
+function saveCodes(cle, s) {
+    stock.setItem(cle, JSON.stringify([...s]));
 }
-function markFreqSent(code) {
-    if (!code)
-        return;
-    const s = loadPendingFreqOut();
+function garderCode(cle, code) {
+    const s = loadCodes(cle);
     s.add(code);
     // Borne la croissance : ne garder que les ~64 demandes les plus récentes (un Set
     // JS conserve l'ordre d'insertion) — évite une accumulation illimitée de demandes
     // jamais acceptées à travers les sessions.
     const arr = [...s];
-    savePendingFreqOut(new Set(arr.slice(-64)));
+    saveCodes(cle, new Set(arr.slice(-64)));
+}
+async function demanderAmi() {
+    const pair = S.currentPeer; // la session peut changer pendant l'envoi
+    try {
+        await invoke("send_freq", { name: myName() });
+        if (pair)
+            garderCode(PENDING_FREQ_OUT, pair);
+        log("Demande d'ami envoyée.");
+    }
+    catch (e) {
+        const t = "🤝 Demande d'ami non envoyée : " + e + ". Renvoie-la ; si la session est fermée, reconnecte-toi d'abord.";
+        log(t);
+        notifier(t);
+    }
+}
+async function accepterDemande() {
+    $("#freqBanner").classList.add("hidden");
+    const code = S.pendingFreqCode || S.currentPeer;
+    if (!code)
+        return;
+    saveMutual(code, S.pendingFreqName);
+    try {
+        await invoke("send_faccept", { name: myName() });
+        log("Demande d'ami acceptée.");
+    }
+    catch (e) {
+        garderCode(PENDING_FACCEPT, code);
+        const t = "🤝 " + memberName(code) + " est dans tes amis, mais ne le sait pas : ton acceptation n'est pas partie (" + e + "). " +
+            "Elle repartira la prochaine fois que tu te connecteras à cet ami. Si c'est lui qui t'appelle, ou si tu n'apparais " +
+            "toujours pas chez lui, qu'il renvoie sa demande.";
+        log(t);
+        notifier(t);
+    }
+}
+/** Une session s'ouvre : l'acceptation que cet ami n'a pas eue part maintenant. */
+async function redireAcceptation(pair) {
+    if (!loadCodes(PENDING_FACCEPT).has(pair))
+        return;
+    try {
+        await invoke("send_faccept", { name: myName() });
+        const reste = loadCodes(PENDING_FACCEPT); // relu : une autre a pu entrer pendant l'envoi
+        reste.delete(pair);
+        saveCodes(PENDING_FACCEPT, reste);
+        log("Demande d'ami de " + memberName(pair) + " : acceptation envoyée.");
+    }
+    catch (e) {
+        log("Acceptation toujours pas partie vers " + memberName(pair) + " : " + e);
+    }
 }
 export function initFriends() {
+    // Couche 5 : le statut des masques a changé (masque.ts ne peut pas importer ce module).
+    document.addEventListener("gl-masques", renderFriends);
     $("#btnAddFriend").onclick = () => {
         if (addFriend($("#friendName").value, $("#friendCode").value)) {
             $("#friendName").value = "";
@@ -265,23 +378,14 @@ export function initFriends() {
         }
     };
     $("#btnRefreshPresence").onclick = refreshPresence;
-    $("#btnFreq").onclick = async () => {
-        try {
-            await invoke("send_freq", { name: myName() });
-            if (S.currentPeer)
-                markFreqSent(S.currentPeer);
-            log("Demande d'ami envoyée.");
-        }
-        catch (e) {
-            log("Demande : " + e);
-        }
-    };
+    $("#btnFreq").onclick = demanderAmi;
+    listen("ghost-connected", (e) => void redireAcceptation(e.payload));
     listen("ghost-freq", (e) => {
         if (!S.currentPeer)
             return;
         // Une demande est DÉJÀ affichée : on ne la remplace pas. « Accepter » valide ce que S.pending*
         // contient AU CLIC ; un FREQ reçu entre l'affichage et le clic changeait le code inscrit
-        // dans la liste blanche sans que l'empreinte vérifiée de vive voix ne soit celle-là
+        // dans la liste blanche sans que l'empreinte affichée ne soit celle-là
         // (audit 2026-11).
         if (!$("#freqBanner").classList.contains("hidden") && S.pendingFreqCode) {
             log("Demande d'ami ignorée : une autre est déjà affichée (réponds-y d'abord).");
@@ -289,7 +393,7 @@ export function initFriends() {
         }
         S.pendingFreqName = e.payload && e.payload.name ? e.payload.name : "";
         // Enregistrer le code PERMANENT de l'autre (pas l'éphémère de la connexion).
-        S.pendingFreqCode = e.payload && e.payload.code ? e.payload.code : S.currentPeer;
+        S.pendingFreqCode = e.payload?.code || e.payload?.from || S.currentPeer;
         // Premier barreau PROPRE à ce site : le nom DÉCLARÉ porté par la demande. Les barreaux
         // bas (empreinte → code court) sont factorisés dans memberName/ensureFpLabel — les deux
         // échelles inline (ici et session.ts) ne partageaient QUE ces barreaux-là.
@@ -305,7 +409,7 @@ export function initFriends() {
                 memberName(S.pendingFreqCode, S.pendingFreqName) +
                     " veut t'ajouter en ami — empreinte " +
                     emp +
-                    ". Compare-la de vive voix avant d'accepter.";
+                    ". Rien ne prouve encore que c'est bien cette personne : une fois amis, appairez-vous en personne (🤝).";
         };
         paint();
         void ensureFpLabel(S.pendingFreqCode, paint);
@@ -314,54 +418,42 @@ export function initFriends() {
         playPing("req");
         $("#freqBanner").classList.remove("hidden");
     });
-    $("#btnFreqAccept").onclick = async () => {
-        $("#freqBanner").classList.add("hidden");
-        if (!S.currentPeer)
-            return;
-        saveMutual(S.pendingFreqCode || S.currentPeer, S.pendingFreqName);
-        try {
-            await invoke("send_faccept", { name: myName() });
-        }
-        catch {
-            /* ignore */
-        }
-        log("Demande d'ami acceptée.");
-    };
+    $("#btnFreqAccept").onclick = accepterDemande;
     $("#btnFreqRefuse").onclick = () => {
         $("#freqBanner").classList.add("hidden");
         log("Demande d'ami refusée.");
     };
     listen("ghost-faccept", (e) => {
-        if (!S.currentPeer)
-            return;
-        const nm = e.payload && e.payload.name ? e.payload.name : "";
-        const code = e.payload && e.payload.code ? e.payload.code : S.currentPeer;
         // #48 (défensif) : un FACCEPT n'est légitime que si J'avais une demande d'ami
-        // sortante en attente sur CETTE connexion. On valide par S.currentPeer (le remote_id
-        // AUTHENTIFIÉ de la connexion, = la clé posée par markFreqSent), PAS par `code` : le
+        // sortante en attente sur CETTE connexion. On valide par `from` (le remote_id
+        // AUTHENTIFIÉ de la connexion, = la clé posée par demanderAmi), PAS par `code` : le
         // code permanent auto-déclaré du payload diffère du remote_id éphémère d'un pas-encore-
         // ami, donc tester pending.has(code) rejetterait une acceptation légitime. On stocke
-        // ensuite l'ami par son code permanent (`code`).
-        const pending = loadPendingFreqOut();
-        if (!pending.has(S.currentPeer)) {
+        // ensuite l'ami par son code permanent (`code`). Ni par S.currentPeer : une session vient
+        // peut-être d'en remplacer une autre, et l'acceptation de l'ancienne vaudrait pour la neuve.
+        const from = e.payload?.from || S.currentPeer;
+        if (!from)
+            return;
+        const nm = clampLabel(e.payload?.name);
+        const code = e.payload?.code || from;
+        const pending = loadCodes(PENDING_FREQ_OUT);
+        if (!pending.has(from)) {
             log("⚠️ Acceptation d'ami reçue sans demande en attente — ignorée.");
             return;
         }
-        pending.delete(S.currentPeer);
-        savePendingFreqOut(pending);
+        pending.delete(from);
+        saveCodes(PENDING_FREQ_OUT, pending);
         saveMutual(code, nm);
         // Ce chemin est AUTOMATIQUE (aucune bannière, aucun clic) : c'est le seul endroit où un
         // code entre dans la liste blanche sans que l'utilisateur voie quoi que ce soit. On nomme
         // donc explicitement l'identité inscrite. `from` (remote_id authentifié) permet en outre
         // de distinguer le cas fort — le pair a composé avec l'identité même qu'il fait
         // enregistrer — du cas ordinaire où le code reste une simple déclaration.
-        const from = e.payload && e.payload.from ? e.payload.from : "";
-        const verifie = !!from && from === code;
-        void ensureFpLabel(code, () => { });
-        log("Ami ajouté (mutuel) ✓" +
+        const verifie = from === code;
+        void loadFingerprints().then(() => log("Ami ajouté (mutuel) ✓" +
             (nm ? " — " + nm : "") +
             " — empreinte " +
             (S.fpCache[code] || shortId(code)) +
-            (verifie ? " (identité de la connexion, vérifiée)" : " (code déclaré — vérifie-le de vive voix)"));
+            (verifie ? " (identité de la connexion, vérifiée)" : " (code déclaré, pas prouvé : appairez-vous en personne, 🤝)")));
     });
 }

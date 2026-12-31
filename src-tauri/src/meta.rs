@@ -22,9 +22,20 @@
 //           contient les données de décodage) — reconnus par la MARQUE `ftyp`, pas
 //           seulement par l'extension (cf. ftyp_est_heif : un `.HIF` était détruit).
 // - PDF   : dictionnaire /Info, /Metadata XMP du catalogue, /ID (via lopdf).
-// - OOXML (docx/xlsx/pptx…) : docProps/core.xml, app.xml, custom.xml blanchis.
-// - ODF (odt/ods/odp…) : meta.xml ET settings.xml blanchis (ce dernier porte le nom
-//           d'imprimante et le blob DEVMODE — souvent nom de service, de site ou de machine).
+// - OOXML (docx/xlsx/pptx…) : docProps/core.xml, app.xml, custom.xml, *.psmdcp et l'étiquette de
+//           confidentialité (docMetadata/LabelInfo.xml) blanchis ; chemin du classeur
+//           (x15ac:absPath de xl/workbook.xml, qui porte le nom du compte Windows) vidé.
+// - ODF (odt/ods/odp…) : meta.xml blanchi, sous-documents compris ; settings.xml vidé à la racine
+//           (nom d'imprimante, blob DEVMODE — souvent nom de service, de site ou de machine —, Rsid) ;
+//           dans un sous-document, seuls ses réglages d'impression et ses Rsid sont retirés (le
+//           reste règle l'affichage de l'objet).
+// - OOXML et ODF : le genre vient du CONTENU ([Content_Types].xml avec une partie Office —
+//           word/, xl/, ppt/, visio/ ou la relation officeDocument —, ou mimetype OpenDocument /
+//           META-INF/manifest.xml), jamais de l'extension. Un autre paquet OPC (MSIX, VSIX, NuGet,
+//           XPS, 3MF) n'est pas réécrit : sa signature resterait invalide. Images, sons et documents incorporés
+//           nettoyés aussi, sur trois niveaux, où qu'ils soient rangés (media/, embeddings/,
+//           Pictures/, Object N) ; archive TOUJOURS réécrite (`zip_neutre.rs`), sans les dates,
+//           commentaires et identifiants que son logiciel d'origine attache à chaque entrée.
 //
 // DEUX POINTS D'ENTRÉE, MÊME CONTRAT :
 // - `prepare(path)`      : chemin FICHIER (envoi de fichier, glisser-déposer).
@@ -38,6 +49,20 @@
 // - Fail-open : si le nettoyage échoue ou n'est pas pris en charge, l'ORIGINAL part
 //   quand même, avec un avertissement VISIBLE (ghost-meta) — on ne bloque jamais un
 //   transfert, mais on ne se tait jamais non plus.
+// - Un format à métadonnées sans nettoyeur est reconnu à ses octets, sous n'importe quel nom
+//   (`SIGNATURES_SANS_NETTOYEUR`) ; SVG et ODF à plat, du texte XML, ne le sont que par l'extension.
+// - Un élément incorporé sans nettoyeur (photo TIFF, vidéo, son OGG, dessin SVG, objet OLE) ou qui
+//   ne se laisse ni lire ni nettoyer garde ses métadonnées : le document est nettoyé autour, et l'utilisateur
+//   prévenu (`CopieNettoyee::reserve`). Même chose pour les parties qu'on ne modifie pas faute de
+//   pouvoir vérifier sans Office que le document s'ouvre encore : réglages d'imprimante
+//   (printerSettings), auteurs des modifications d'une présentation (ppt/changesInfos), modèle
+//   attaché par chemin (attachedTemplate), versions antérieures d'un ODF (Versions/), et pour les
+//   parties chiffrées d'un ODF protégé par mot de passe. Seuls BMP, WMF, et EMF/SVM sans photo
+//   incorporée passent sans avertissement : un EMF+ de GDI+ peut garder la photo d'origine entière.
+// - Un document signé (OOXML ou ODF) n'est pas réécrit : la signature deviendrait invalide. Il part
+//   tel quel, avec l'avertissement, comme un PDF signé.
+// - La vignette de première page est nettoyée de ses métadonnées, pas de son contenu : elle montre
+//   toujours la première page.
 // - On nettoie les MÉTADONNÉES, pas le CONTENU : commentaires/révisions/auteurs dans
 //   le corps d'un docx (word/comments.xml, people.xml), annotations et XMP par page
 //   d'un PDF, texte incrusté — c'est du contenu que l'utilisateur peut vouloir
@@ -45,10 +70,13 @@
 // - Le NOM du fichier part tel quel (comportement historique de l'app) : le nom est
 //   souvent lui-même une métadonnée — à l'utilisateur de renommer avant envoi.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::zip_neutre::ZipNeutre;
 
 /// Taille max. d'un fichier chargé EN MÉMOIRE pour nettoyage (images, audio, docs).
 const MAX_IN_MEMORY: u64 = 256 * 1024 * 1024;
@@ -61,21 +89,58 @@ const MAX_IN_MEMORY: u64 = 256 * 1024 * 1024;
 const MAX_PDF: u64 = 64 * 1024 * 1024;
 /// Taille max. d'une vidéo recopiée pour patch (copie disque, pas de chargement RAM).
 const MAX_MP4_COPY: u64 = 2 * 1024 * 1024 * 1024;
-/// Âge au-delà duquel une copie nettoyée du dossier temporaire est purgée. 24 h : un
-/// envoi de GROUPE attend l'acceptation du pair sans limite et les tranches rouvrent
-/// le fichier par chemin — purger trop tôt casserait un transfert accepté tardivement.
-/// NB : les copies sont en CLAIR dans %TEMP% (dossier par-utilisateur sous Windows),
-/// sur le disque de l'émetteur — au même titre que l'original juste à côté.
-const TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Âge au-delà duquel une copie nettoyée ORPHELINE (coupure de courant en plein envoi) est
+/// purgée. Sous Windows, une copie en cours d'envoi refuse d'être supprimée (`CopieNettoyee`) :
+/// les 10 min couvrent seulement le temps de l'écrire. Ailleurs, rien ne la protège : 24 h, car un
+/// envoi de GROUPE attend l'accord du pair sans limite et les tranches la rouvrent par chemin.
+const TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(if cfg!(windows) { 600 } else { 24 * 3600 });
 /// Garde-fou contre les structures pathologiques (nombre max d'atomes MP4 parcourus).
 const MAX_BOXES: usize = 65_536;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Copie nettoyée, en clair dans %TEMP% : elle n'existe que le temps de l'envoi (couche 7).
+/// Lâcher la valeur la supprime. Sous Windows, la poignée (`FILE_FLAG_DELETE_ON_CLOSE`) la fait
+/// aussi supprimer par le système si l'app est tuée, et interdit à un autre de la modifier.
+pub struct CopieNettoyee {
+    chemin: PathBuf,
+    /// Ce qui garde ses métadonnées (éléments incorporés, parties chiffrées) : à dire à l'utilisateur.
+    pub reserve: Reserve,
+    /// Absente si la copie n'a pas pu être rouverte : `Drop` la supprime quand même.
+    poignee: Option<fs::File>,
+}
+
+impl CopieNettoyee {
+    fn garder(chemin: PathBuf) -> Self {
+        #[cfg(windows)]
+        let poignee = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ};
+            fs::OpenOptions::new().access_mode(DELETE).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&chemin).ok()
+        };
+        #[cfg(not(windows))]
+        let poignee = None;
+        Self { chemin, reserve: Reserve::default(), poignee }
+    }
+}
+
+impl AsRef<Path> for CopieNettoyee {
+    fn as_ref(&self) -> &Path {
+        &self.chemin
+    }
+}
+
+impl Drop for CopieNettoyee {
+    fn drop(&mut self) {
+        drop(self.poignee.take());
+        let _ = fs::remove_file(&self.chemin); // déjà supprimée avec la poignée, en général
+    }
+}
+
 /// Résultat de la préparation d'un fichier avant envoi.
 pub enum Prep {
     /// Copie nettoyée écrite dans le dossier temporaire : c'est ELLE qu'il faut lire.
-    Cleaned(PathBuf),
+    Cleaned(CopieNettoyee),
     /// Rien à changer : pas de métadonnées trouvées, ou format qui n'en porte pas.
     Untouched,
     /// Format à métadonnées CONNU mais non nettoyable (raison) : original + avertir.
@@ -87,6 +152,14 @@ pub enum Prep {
 /// Prépare un fichier pour l'envoi : purge les vieilles copies, route selon
 /// l'extension, écrit la copie nettoyée. BLOQUANT (à appeler via spawn_blocking).
 pub fn prepare(path: &Path) -> Prep {
+    match router(path) {
+        // Le texte d'un échec peut citer un nom d'entrée choisi par l'auteur du document.
+        Prep::Failed(e) => Prep::Failed(assainir_texte(&e)),
+        r => r,
+    }
+}
+
+fn router(path: &Path) -> Prep {
     gc_temp();
     let ext = path
         .extension()
@@ -97,6 +170,13 @@ pub fn prepare(path: &Path) -> Prep {
         Ok(m) => m.len(),
         Err(e) => return Prep::Failed(format!("lecture: {e}")),
     };
+    if extension_document(&ext) {
+        // Un docx protégé par mot de passe est un conteneur OLE chiffré, pas un ZIP.
+        return match sniff_magic(path) {
+            Some(Magic::Ole) => Prep::Skipped(OLE_SANS_NETTOYEUR),
+            _ => clean_zip_doc(path, size),
+        };
+    }
     match ext.as_str() {
         "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" | "jif" => {
             clean_in_memory(path, size, clean_jpeg)
@@ -105,12 +185,11 @@ pub fn prepare(path: &Path) -> Prep {
         "webp" => clean_in_memory(path, size, clean_webp),
         "gif" => clean_in_memory(path, size, clean_gif),
         "wav" => clean_in_memory(path, size, clean_wav),
-        "mp3" => clean_in_memory(path, size, clean_mp3),
+        // Un MP3 peut commencer sans signature connue : son nettoyeur cherche ses étiquettes aux deux
+        // bouts. Tout autre format reconnu suit ses octets (dernière branche), malgré ce nom.
+        "mp3" if matches!(sniff_magic(path), None | Some(Magic::Mp3)) => clean_in_memory(path, size, clean_mp3),
         "mp4" | "m4a" | "m4v" | "mov" | "3gp" => clean_mp4_file(path, size),
         "pdf" => clean_pdf_file(path, size),
-        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" | "dotx" | "xltx" | "potx"
-        | "ppsx" => clean_zip_doc(path, size, ZipDoc::Ooxml),
-        "odt" | "ods" | "odp" | "odg" => clean_zip_doc(path, size, ZipDoc::Odf),
         // Métadonnées présentes mais nettoyage non implémenté : prévenir, ne pas se taire.
         // (heic/heif = photos iPhone : EXIF/GPS complet ; RAW constructeurs ; conteneurs
         // vidéo à tags ; formats bureautiques hérités ; svg = XML avec commentaires.)
@@ -118,7 +197,7 @@ pub fn prepare(path: &Path) -> Prep {
         "heic" | "heif" | "hif" | "heics" | "heifs" | "avifs" | "tif" | "tiff" | "avi" | "mkv" | "webm" | "flac" | "ogg"
         | "opus" | "aac" | "wma" | "wmv" | "doc" | "xls" | "ppt" | "rtf" | "dng" | "cr2"
         | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf" | "avif" | "jxl" | "svg" | "mts"
-        | "m2ts" | "mpg" | "mpeg" | "flv" | "3g2" | "mka" | "m4b" => {
+        | "m2ts" | "mpg" | "mpeg" | "flv" | "3g2" | "mka" | "m4b" | "fodt" | "fods" | "fodp" | "fodg" => {
             Prep::Skipped("format à métadonnées non nettoyable pour l'instant")
         }
         // Extension inconnue/absente : ne pas se fier à l'extension SEULE (un JPEG en
@@ -128,6 +207,7 @@ pub fn prepare(path: &Path) -> Prep {
         _ => match sniff_magic(path) {
             Some(Magic::Heif) => Prep::Skipped(HEIF_NON_NETTOYABLE),
             Some(Magic::SansNettoyeur) => Prep::Skipped(FORMAT_SANS_NETTOYEUR),
+            Some(Magic::Ole) => Prep::Skipped(OLE_SANS_NETTOYEUR),
             Some(Magic::Jpeg) => clean_in_memory(path, size, clean_jpeg),
             Some(Magic::Png) => clean_in_memory(path, size, clean_png),
             Some(Magic::Webp) => clean_in_memory(path, size, clean_webp),
@@ -136,9 +216,9 @@ pub fn prepare(path: &Path) -> Prep {
             Some(Magic::Mp3) => clean_in_memory(path, size, clean_mp3),
             Some(Magic::Mp4) => clean_mp4_file(path, size),
             Some(Magic::Pdf) => clean_pdf_file(path, size),
-            // ZIP au contenu inconnu (peut être un docx/odt renommé) : on ne devine
-            // pas OOXML vs ODF sans l'ouvrir — rester visible plutôt que se taire.
-            Some(Magic::Zip) => Prep::Skipped("extension ne correspond pas au contenu"),
+            // ZIP sous une autre extension (docx renommé, .dotm, .ott, simple archive) : le genre
+            // se lit dans l'archive ; ni OOXML ni ODF, il part avec un avertissement visible.
+            Some(Magic::Zip) => clean_zip_doc(path, size),
             None => Prep::Untouched,
         },
     }
@@ -198,15 +278,36 @@ enum Magic {
     Heif,
     Pdf,
     Zip,
-    /// Format porteur de métadonnées RECONNU par son contenu mais sans nettoyeur : TIFF (conteneur
-    /// EXIF des RAW Pentax/Samsung/Nikon…), PSD, AIFF, et le CR3 de Canon (ftyp `crx `, dont
-    /// l'EXIF/GPS vit dans `moov/uuid` que le nettoyeur MP4 ignore). Audit 2026-11 : ces fichiers,
-    /// sans extension connue, partaient sans le moindre événement (TIFF/PSD) ou étaient
-    /// annoncés « nettoyés » alors que leur GPS restait (CR3).
+    /// Format porteur de métadonnées RECONNU par son contenu mais sans nettoyeur : ceux de
+    /// `SIGNATURES_SANS_NETTOYEUR`, AVI, AIFF, et le CR3 de Canon (ftyp `crx `, dont l'EXIF/GPS vit
+    /// dans `moov/uuid` que le nettoyeur MP4 ignore). Audit 2026-11 : ces fichiers, sans extension
+    /// connue, partaient sans le moindre événement ou étaient annoncés « nettoyés » alors que leur
+    /// GPS restait (CR3).
     SansNettoyeur,
+    /// Conteneur OLE (D0 CF 11 E0) : ancien format Office (.doc, .xls, .ppt, .pps, .dot, .msg…), ou
+    /// document OOXML protégé par mot de passe. Auteur, société, dates : aucun nettoyeur.
+    Ole,
 }
 
-const FORMAT_SANS_NETTOYEUR: &str = "format à métadonnées (TIFF/RAW, PSD, AIFF, CR3) non nettoyable pour l'instant";
+const OLE_SANS_NETTOYEUR: &str = "ancien format Office ou document protégé par mot de passe : métadonnées non nettoyables pour l'instant";
+
+const FORMAT_SANS_NETTOYEUR: &str = "format à métadonnées (photo TIFF/RAW, JPEG XL ou PSD, vidéo AVI, MKV/WebM, WMV, FLV ou MPEG, \
+    son FLAC, OGG, WMA, AIFF ou WAV RF64, texte RTF) non nettoyable pour l'instant";
+
+/// Débuts de fichier des formats porteurs de métadonnées et sans nettoyeur. Sans eux, le même fichier
+/// partait en silence dès que son nom ne disait pas son format.
+const SIGNATURES_SANS_NETTOYEUR: &[&[u8]] = &[
+    // TIFF et BigTIFF (II/MM), conteneurs EXIF de la plupart des RAW ; RAW Panasonic, Olympus, Fujifilm.
+    b"II*\0", b"MM\0*", b"II+\0", b"MM\0+", b"IIU\0", b"IIRO\x08\0\0\0", b"IIRS\x08\0\0\0", b"MMOR\0\0\0\x08", b"FUJIFILMCCD-RAW",
+    // RAW des anciens Canon (CRW), Minolta, Sigma.
+    b"II\x1A\0\0\0HEAPCCDR", b"\0MRM", b"FOVb",
+    // JPEG XL (conteneur), PSD.
+    b"\0\0\0\x0CJXL \r\n\x87\n", b"8BPS",
+    // MKV/WebM/MKA, WMV et WMA, FLV, MPEG (multiplexé, puis vidéo seule).
+    b"\x1A\x45\xDF\xA3", b"\x30\x26\xB2\x75\x8E\x66\xCF\x11", b"FLV\x01", b"\0\0\x01\xBA", b"\0\0\x01\xB3",
+    // FLAC, OGG et Opus, WAV de plus de 4 Go ; RTF.
+    b"fLaC", b"OggS", b"RF64\xFF\xFF\xFF\xFFWAVE", b"BW64\xFF\xFF\xFF\xFFWAVE", b"{\\rtf",
+];
 
 const HEIF_NON_NETTOYABLE: &str = "HEIF/AVIF : métadonnées non nettoyables pour l'instant";
 
@@ -250,7 +351,6 @@ const SNIFF_LEN: usize = 64;
 
 /// Renifle les premiers octets pour reconnaître un format porteur de métadonnées.
 fn sniff_magic(path: &Path) -> Option<Magic> {
-    use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
     let mut buf = [0u8; SNIFF_LEN];
     let n = f.read(&mut buf).ok()?;
@@ -278,6 +378,9 @@ fn sniff_bytes(h: &[u8]) -> Option<Magic> {
         if form == b"WAVE" {
             return Some(Magic::Wav);
         }
+        if form == b"AVI " {
+            return Some(Magic::SansNettoyeur);
+        }
         return None;
     }
     if h.len() >= 5 && &h[..5] == b"%PDF-" {
@@ -286,20 +389,24 @@ fn sniff_bytes(h: &[u8]) -> Option<Magic> {
     if h.len() >= 4 && &h[..4] == b"PK\x03\x04" {
         return Some(Magic::Zip);
     }
+    if h.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return Some(Magic::Ole);
+    }
     if h.len() >= 8 && &h[4..8] == b"ftyp" {
         if h.len() >= 12 && &h[8..12] == b"crx " {
             return Some(Magic::SansNettoyeur); // Canon CR3 : photo, pas une vidéo
         }
         return Some(if ftyp_est_heif(h) { Magic::Heif } else { Magic::Mp4 });
     }
-    // TIFF classique et BigTIFF (II/MM), PSD, AIFF/AIFC : porteurs d'EXIF/XMP, sans nettoyeur.
-    if h.len() >= 4
-        && (h[..4] == [0x49, 0x49, 0x2A, 0x00]
-            || h[..4] == [0x4D, 0x4D, 0x00, 0x2A]
-            || h[..4] == [0x49, 0x49, 0x2B, 0x00]
-            || h[..4] == [0x4D, 0x4D, 0x00, 0x2B]
-            || &h[..4] == b"8BPS")
-    {
+    // Film QuickTime sans `ftyp` : un autre atome vient d'abord. « free », « skip » et « wide » sont aussi des
+    // mots : dans un texte, la taille qui les précède dépasserait 16 Mio.
+    if h.len() >= 8 && (matches!(&h[4..8], b"moov" | b"mdat") || h[0] == 0 && matches!(&h[4..8], b"wide" | b"free" | b"skip" | b"pnot")) {
+        return Some(Magic::Mp4);
+    }
+    // Transport MPEG (.ts, et .mts des caméscopes, où 4 octets précèdent chaque paquet) : le premier
+    // paquet est une table, PID 0 ou 17.
+    let paquet_ts = |o: usize| h.len() >= o + 4 && h[o..o + 2] == *b"G@" && matches!(h[o + 2], 0 | 17) && h[o + 3] >> 4 == 1;
+    if SIGNATURES_SANS_NETTOYEUR.iter().any(|s| h.starts_with(s)) || paquet_ts(0) || paquet_ts(4) {
         return Some(Magic::SansNettoyeur);
     }
     if h.len() >= 12 && &h[..4] == b"FORM" && (&h[8..12] == b"AIFF" || &h[8..12] == b"AIFC") {
@@ -336,11 +443,8 @@ fn temp_path(orig: &Path) -> PathBuf {
     dir.join(format!("clean-{pid}-{ts}-{n}.{ext}"))
 }
 
-/// Purge les copies nettoyées assez vieilles pour qu'aucun envoi ne les lise encore.
-/// (Les tranches parallèles rouvrent le fichier par chemin pendant tout le transfert :
-/// on ne peut pas supprimer à la fin d'UNE tâche, un envoi de groupe peut durer.)
-/// Appelée avant chaque préparation ET au démarrage de l'app (main.rs) — sinon les
-/// copies du dernier envoi d'une session resteraient indéfiniment.
+/// Purge les copies nettoyées orphelines : une coupure de courant, ou une version d'avant
+/// `CopieNettoyee`, les laisse sur le disque. Appelée avant chaque préparation et au démarrage.
 pub fn gc_temp() {
     if let Ok(rd) = fs::read_dir(temp_dir()) {
         for e in rd.flatten() {
@@ -499,10 +603,10 @@ fn clean_in_memory(path: &Path, size: u64, f: Cleaner) -> Prep {
         Ok(Some(bytes)) => {
             let tmp = temp_path(path);
             match fs::write(&tmp, &bytes) {
-                Ok(()) => Prep::Cleaned(tmp),
+                Ok(()) => Prep::Cleaned(CopieNettoyee::garder(tmp)),
                 Err(e) => {
                     // Écriture partielle (disque plein) : ne pas laisser d'orphelin
-                    // jusqu'à la purge 24 h — cohérent avec les chemins MP4/PDF/ZIP.
+                    // jusqu'à la purge — cohérent avec les chemins MP4/PDF/ZIP.
                     let _ = fs::remove_file(&tmp);
                     Prep::Failed(format!("écriture temporaire: {e}"))
                 }
@@ -735,24 +839,29 @@ fn clean_mp3(d: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let mut start = 0usize;
     let mut end = d.len();
     let mut changed = false;
-    // ID3v2 en tête : 10 octets d'en-tête + taille « syncsafe » (+ pied éventuel).
-    if d.len() >= 10 && &d[..3] == b"ID3" {
-        if d[6] | d[7] | d[8] | d[9] >= 0x80 {
+    // ID3v2 en tête : 10 octets d'en-tête + taille « syncsafe » (+ pied éventuel). Il y en a parfois deux.
+    while d.len() >= start + 10 && d[start..].starts_with(b"ID3") {
+        let h = &d[start..start + 10];
+        if h[6] | h[7] | h[8] | h[9] >= 0x80 {
             return Err("taille ID3v2 invalide".into());
         }
-        let sz = ((d[6] as usize) << 21)
-            | ((d[7] as usize) << 14)
-            | ((d[8] as usize) << 7)
-            | (d[9] as usize);
+        let sz = ((h[6] as usize) << 21)
+            | ((h[7] as usize) << 14)
+            | ((h[8] as usize) << 7)
+            | (h[9] as usize);
         let mut total = 10 + sz;
-        if d[5] & 0x10 != 0 {
+        if h[5] & 0x10 != 0 {
             total += 10; // pied ID3v2.4
         }
-        if total > d.len() {
+        if total > d.len() - start {
             return Err("ID3v2 tronqué".into());
         }
-        start = total;
+        start += total;
         changed = true;
+    }
+    // Un FLAC peut porter une étiquette ID3 : sans elle, il garde les siennes, et n'est pas « nettoyé ».
+    if !matches!(sniff_bytes(&d[start..]), None | Some(Magic::Mp3)) {
+        return Err("ce n'est pas un MP3 derrière son étiquette ID3".into());
     }
     // ID3v1 en queue : 128 octets commençant par « TAG ».
     if end >= start + 128 && &d[end - 128..end - 125] == b"TAG" {
@@ -786,7 +895,6 @@ const XMP_BOX_UUID: [u8; 16] = [
 
 /// Lit les 16 octets d'usertype d'une box `uuid` (à `pos`) et dit si c'est du XMP.
 fn mp4_uuid_is_xmp(f: &mut fs::File, pos: u64) -> Result<bool, String> {
-    use std::io::Read;
     let mut id = [0u8; 16];
     f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
     f.read_exact(&mut id).map_err(|e| e.to_string())?;
@@ -801,7 +909,7 @@ fn clean_mp4_file(path: &Path, size: u64) -> Prep {
     // passer par ce nettoyeur — sa boîte `meta` porte l'image elle-même (cf. ftyp_est_heif).
     match sniff_magic(path) {
         Some(Magic::Heif) => return Prep::Skipped(HEIF_NON_NETTOYABLE),
-        Some(Magic::SansNettoyeur) => return Prep::Skipped(FORMAT_SANS_NETTOYEUR), // CR3 sous extension vidéo
+        Some(Magic::SansNettoyeur) => return Prep::Skipped(FORMAT_SANS_NETTOYEUR), // CR3, MKV… sous extension vidéo
         _ => {}
     }
     match mp4_meta_offsets(path) {
@@ -810,7 +918,7 @@ fn clean_mp4_file(path: &Path, size: u64) -> Prep {
         Ok(spans) => {
             let tmp = temp_path(path);
             match copy_with_free_patches(path, &tmp, &spans) {
-                Ok(()) => Prep::Cleaned(tmp),
+                Ok(()) => Prep::Cleaned(CopieNettoyee::garder(tmp)),
                 Err(e) => {
                     let _ = fs::remove_file(&tmp);
                     Prep::Failed(e)
@@ -826,7 +934,6 @@ fn read_box_header(
     pos: u64,
     flen: u64,
 ) -> Result<(u64, [u8; 4], u64), String> {
-    use std::io::Read;
     let mut hdr = [0u8; 8];
     f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
     f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
@@ -964,6 +1071,11 @@ enum PdfOutcome {
     Signed,
 }
 
+/// Délai du sous-processus PDF. Le plus gros fichier accepté (64 Mio) se nettoie en moins d'une
+/// seconde : au-delà de ce délai, le parseur tourne en rond et l'envoi l'attendrait pour toujours
+/// (audit 2026-11).
+const DELAI_PDF: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Point d'entrée du SOUS-PROCESSUS de nettoyage PDF (#12) : appelé par main.rs quand
 /// l'app est relancée avec `--gl-clean-pdf <in> <out>`. Renvoie un code de sortie que
 /// `clean_pdf_file` mappe vers un `Prep`. catch_unwind contient les paniques internes de
@@ -980,6 +1092,23 @@ pub fn clean_pdf_worker(in_path: &str, out_path: &str) -> i32 {
     }
 }
 
+/// Comme `Command::status`, mais tue le processus s'il dure plus que `delai`. Son code n'est alors
+/// aucun de ceux de `clean_pdf_worker` : l'appelant le traite comme un processus tué.
+fn statut_sous(cmd: &mut std::process::Command, delai: std::time::Duration) -> std::io::Result<std::process::ExitStatus> {
+    let mut enfant = cmd.spawn()?;
+    let depart = std::time::Instant::now();
+    loop {
+        if let Some(statut) = enfant.try_wait()? {
+            return Ok(statut);
+        }
+        if depart.elapsed() >= delai {
+            enfant.kill()?;
+            return enfant.wait();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn clean_pdf_file(path: &Path, size: u64) -> Prep {
     // Plafond PDF prudent (deflate-bomb, cf. MAX_PDF) : au-delà, Skipped VISIBLE.
     if size > MAX_PDF {
@@ -992,16 +1121,12 @@ fn clean_pdf_file(path: &Path, size: u64) -> Prep {
     // Skipped VISIBLE (métadonnées non retirées mais transfert préservé — contrat respecté).
     // Le code de sortie encode le résultat (voir clean_pdf_worker).
     let code = std::env::current_exe().ok().and_then(|exe| {
-        std::process::Command::new(exe)
-            .arg("--gl-clean-pdf")
-            .arg(path.as_os_str())
-            .arg(tmp.as_os_str())
-            .status()
-            .ok()
-            .map(|s| s.code())
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--gl-clean-pdf").arg(path.as_os_str()).arg(tmp.as_os_str());
+        statut_sous(&mut cmd, DELAI_PDF).ok().map(|s| s.code())
     });
     match code {
-        Some(Some(0)) => Prep::Cleaned(tmp),
+        Some(Some(0)) => Prep::Cleaned(CopieNettoyee::garder(tmp)),
         Some(Some(10)) => {
             let _ = fs::remove_file(&tmp);
             Prep::Untouched
@@ -1018,7 +1143,7 @@ fn clean_pdf_file(path: &Path, size: u64) -> Prep {
             let _ = fs::remove_file(&tmp);
             Prep::Failed("PDF: parseur en échec (fichier malformé)".to_string())
         }
-        // Sous-processus tué (OOM/abort) ou code inattendu : repli VISIBLE, transfert préservé.
+        // Sous-processus tué (OOM/abort, délai) ou code inattendu : repli VISIBLE, transfert préservé.
         Some(_) => {
             let _ = fs::remove_file(&tmp);
             Prep::Skipped("PDF trop coûteux à décompresser — nettoyage sauté")
@@ -1026,13 +1151,13 @@ fn clean_pdf_file(path: &Path, size: u64) -> Prep {
         // Impossible de lancer le sous-processus (current_exe/spawn en échec, rare).
         //
         // Il y avait ici un repli IN-PROCESS protégé par catch_unwind. Il a été retiré :
-        // catch_unwind rattrape les paniques, PAS un débordement de pile. Or lopdf 0.34 est
-        // exactement vulnérable à ça sur des objets profondément imbriqués
-        // (RUSTSEC-2026-0187), et sous Windows un débordement termine le processus par
-        // STATUS_STACK_OVERFLOW — sans dépilage, donc sans rattrapage possible. Le repli
-        // transformait donc un cas déjà dégradé en crash de toute l'application, sur un
-        // fichier fourni par l'utilisateur. Toute la raison d'être du sous-processus isolé
-        // (voir le commentaire plus haut) était d'éviter précisément cela.
+        // catch_unwind rattrape les paniques, PAS un débordement de pile. lopdf 0.34 y était
+        // exposé sur des objets profondément imbriqués, et sous Windows un débordement
+        // termine le processus par STATUS_STACK_OVERFLOW — sans dépilage, donc sans
+        // rattrapage possible. Le repli transformait donc un cas déjà dégradé en crash de
+        // toute l'application, sur un fichier fourni par l'utilisateur. Le sous-processus
+        // isolé (voir le commentaire plus haut) reste la frontière quelle que soit la
+        // version de lopdf : rien ici ne suppose que la suivante n'a plus ce défaut.
         //
         // Un Skipped VISIBLE respecte le contrat du module : le transfert n'échoue pas,
         // l'utilisateur est prévenu que les métadonnées n'ont pas été retirées.
@@ -1149,129 +1274,562 @@ const BLANK_ODF_META: &str = r#"<?xml version="1.0" encoding="UTF-8"?><office:do
 /// `settings.xml`, réécrit par LibreOffice à CHAQUE enregistrement, contient la
 /// configuration d'impression du document : `PrinterName` (en entreprise, très souvent
 /// le nom du service, de l'étage ou du site) et `PrinterSetup`, un blob DEVMODE base64
-/// qui porte fréquemment le nom de machine ou de domaine. Sans ce blanchiment, l'app
-/// annonçait « 🧹 Métadonnées retirées » pour un ODF dont ces champs partaient intacts.
+/// qui porte fréquemment le nom de machine ou de domaine, ainsi que `Rsid`/`RsidRoot`,
+/// identifiants de suivi des modifications. Vidé en entier à la racine du document.
 const BLANK_ODF_SETTINGS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" office:version="1.2"><office:settings/></office:document-settings>"#;
 
-fn clean_zip_doc(path: &Path, size: u64, kind: ZipDoc) -> Prep {
+/// `docMetadata/LabelInfo.xml` : étiquette de confidentialité Microsoft, avec l'identifiant de
+/// l'organisation. Liste vide, permise par le schéma.
+const BLANK_LABELS: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#;
+
+const DOCUMENT_SIGNE: &str = "document signé : nettoyage sauté pour garder la signature valide";
+const ZIP_SANS_NETTOYEUR: &str = "archive ZIP qui n'est ni un document Office ni un OpenDocument : son contenu n'est pas nettoyé";
+
+/// Extensions des documents ZIP : elles désignent un élément incorporé à ouvrir, et envoient un
+/// fichier au nettoyeur de documents. Le genre (OOXML ou ODF), lui, vient toujours du CONTENU.
+fn extension_document(ext: &str) -> bool {
+    matches!(
+        ext,
+        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" | "dotx" | "dotm" | "xltx" | "xltm" | "potx" | "potm" | "ppsx" | "ppsm"
+            | "xlsb" | "xlam" | "ppam" | "vsdx" | "vsdm" | "vstx" | "vstm"
+            | "odt" | "ods" | "odp" | "odg" | "odf" | "odc" | "odm" | "ott" | "ots" | "otp" | "otg"
+    )
+}
+
+impl ZipDoc {
+    /// Contenu vide d'une entrée de propriétés ; `bas` : son nom en minuscules (les noms de parties OPC
+    /// sont insensibles à la casse). Remplacée et non retirée : [Content_Types].xml ou manifest.xml
+    /// la référence, l'enlever casserait le document.
+    fn blanc(self, bas: &str) -> Option<&'static str> {
+        match self {
+            Self::Ooxml => match bas {
+                "docprops/core.xml" => Some(BLANK_CORE),
+                "docprops/app.xml" => Some(BLANK_APP),
+                "docprops/custom.xml" => Some(BLANK_CUSTOM),
+                "docmetadata/labelinfo.xml" => Some(BLANK_LABELS),
+                // Propriétés « cœur » écrites par System.IO.Packaging / le SDK Open XML, à un
+                // autre emplacement que docProps/core.xml (désigné par _rels/.rels).
+                p if p.starts_with("package/services/metadata/core-properties/") && p.ends_with(".psmdcp") => Some(BLANK_CORE),
+                _ => None,
+            },
+            // meta.xml à la racine ou dans un sous-document (« Object 1/meta.xml » : graphique,
+            // classeur) ; settings.xml à la racine seulement (voir `nettoyer_partie`).
+            Self::Odf => match bas {
+                "settings.xml" => Some(BLANK_ODF_SETTINGS),
+                _ if bas.rsplit('/').next() == Some("meta.xml") => Some(BLANK_ODF_META),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Ce qui empêche de réécrire un document.
+enum Echec {
+    /// Borne de taille ou archive piégée : le document ENTIER part tel quel, avec l'avertissement.
+    Borne(String),
+    /// Contenu illisible. Pour une partie ou un élément incorporé : recopié tel quel et signalé (réserve).
+    Illisible(String),
+}
+
+impl From<String> for Echec {
+    fn from(s: String) -> Self {
+        Echec::Illisible(s)
+    }
+}
+
+impl From<&str> for Echec {
+    fn from(s: &str) -> Self {
+        Echec::Illisible(s.into())
+    }
+}
+
+impl Echec {
+    fn texte(self) -> String {
+        match self {
+            Echec::Borne(s) | Echec::Illisible(s) => s,
+        }
+    }
+}
+
+/// Ce qu'on reconnaît d'une archive ZIP à ses noms d'entrées, jamais à son extension.
+enum Nature {
+    Document(ZipDoc),
+    /// Document signé : le réécrire casserait la signature.
+    Signe,
+    /// Ni OOXML ni ODF.
+    Autre,
+}
+
+/// Ouvre une archive et dit ce qu'elle est. Refuse une archive dont des entrées se recouvrent :
+/// recopiées une à une, N entrées qui désignent les mêmes octets multiplieraient la sortie par N.
+fn ouvrir<R: Read + Seek>(source: R) -> Result<(zip::ZipArchive<R>, Nature), Echec> {
+    let mut zin = zip::ZipArchive::new(source).map_err(|e| e.to_string())?;
+    let (mut types, mut partie_office, mut relations) = (false, false, None);
+    let (mut manifeste, mut type_odf, mut signe) = (false, None, false);
+    // Un nom indécodable ne peut être aucun de ceux qu'on cherche.
+    for nom in zin.file_names().flatten() {
+        let bas = nom.to_ascii_lowercase();
+        types |= bas == "[content_types].xml";
+        partie_office |= ["word/", "xl/", "ppt/", "visio/"].iter().any(|d| bas.starts_with(d));
+        manifeste |= bas == "meta-inf/manifest.xml";
+        // Signatures Office, ODF, OPC générique (System.IO.Packaging, VSIX, XPS), MSIX/APPX, NuGet.
+        signe |= bas.starts_with("_xmlsignatures/")
+            || bas == "meta-inf/documentsignatures.xml"
+            || bas.starts_with("package/services/digital-signature/")
+            || bas == "appxsignature.p7x"
+            || bas == ".signature.p7s";
+        if bas == "mimetype" {
+            type_odf = Some(nom.to_string());
+        } else if bas == "_rels/.rels" {
+            relations = Some(nom.to_string());
+        }
+    }
+    // [Content_Types].xml est commun à tous les paquets OPC (MSIX, VSIX, NuGet, XPS, 3MF) : seul
+    // un document Office a une partie Office, ou la relation officeDocument (parties à la racine).
+    let ooxml = types
+        && (partie_office
+            || relations.is_some_and(|nom| {
+                let mut rels = Vec::new();
+                zin.by_name(&nom).is_ok_and(|e| e.take(1 << 16).read_to_end(&mut rels).is_ok())
+                    && rels.to_ascii_lowercase().windows(29).any(|w| w.starts_with(b"relationships/officedocument") && matches!(w[28], b'"' | b'\''))
+            }));
+    // `mimetype` seul ne suffit pas : un EPUB en a un aussi. Il faut le type OpenDocument.
+    let odf = manifeste
+        || type_odf.is_some_and(|nom| {
+            let mut debut = Vec::new();
+            zin.by_name(&nom).is_ok_and(|e| e.take(64).read_to_end(&mut debut).is_ok())
+                && debut.starts_with(b"application/vnd.oasis.opendocument")
+        });
+    let nature = match (ooxml, odf) {
+        _ if signe && (ooxml || odf) => return Ok((zin, Nature::Signe)),
+        (true, _) => Nature::Document(ZipDoc::Ooxml),
+        (false, true) => Nature::Document(ZipDoc::Odf),
+        (false, false) => return Ok((zin, Nature::Autre)),
+    };
+    if zin.len() >= usize::from(u16::MAX) {
+        return Err("trop d'entrées dans le document".into());
+    }
+    if zin.has_overlapping_files().map_err(|e| e.to_string())? {
+        return Err(Echec::Borne("des entrées du document se recouvrent (archive piégée)".into()));
+    }
+    Ok((zin, nature))
+}
+
+fn clean_zip_doc(path: &Path, size: u64) -> Prep {
+    let source = match fs::File::open(path) {
+        Ok(f) => std::io::BufReader::new(f),
+        Err(e) => return Prep::Failed(format!("document: {e}")),
+    };
+    let (zin, kind) = match ouvrir(source) {
+        Ok((zin, Nature::Document(kind))) => (zin, kind),
+        Ok((_, Nature::Signe)) => return Prep::Skipped(DOCUMENT_SIGNE),
+        Ok((_, Nature::Autre)) => return Prep::Skipped(ZIP_SANS_NETTOYEUR),
+        Err(e) => return Prep::Failed(format!("document: {}", e.texte())),
+    };
     if size > MAX_IN_MEMORY {
         return Prep::Skipped("trop volumineux pour le nettoyage");
     }
     let tmp = temp_path(path);
-    match clean_zip_inner(path, &tmp, kind) {
-        Ok(true) => Prep::Cleaned(tmp),
-        Ok(false) => {
-            let _ = fs::remove_file(&tmp);
-            Prep::Untouched
+    let resultat = fs::File::create(&tmp).map_err(|e| Echec::from(e.to_string())).and_then(|sortie| {
+        let mut suivi = Suivi { restant: MAX_IN_MEMORY, reserve: Reserve::default() };
+        nettoyer_zip(zin, std::io::BufWriter::new(sortie), kind, &mut suivi, 0).map(|_| suivi.reserve)
+    });
+    match resultat {
+        Ok(reserve) => {
+            let mut copie = CopieNettoyee::garder(tmp);
+            copie.reserve = reserve;
+            Prep::Cleaned(copie)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
-            Prep::Failed(format!("document: {e}"))
+            Prep::Failed(format!("document: {}", e.texte()))
         }
     }
 }
 
-fn clean_zip_inner(path: &Path, out: &Path, kind: ZipDoc) -> Result<bool, String> {
-    let f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut zin = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-    let fo = fs::File::create(out).map_err(|e| e.to_string())?;
-    let mut zout = zip::ZipWriter::new(fo);
-    let mut changed = false;
-    let mut media_restant = MAX_IN_MEMORY; // budget TOTAL d'octets d'images intégrées décompressées
+/// Ce qu'une copie nettoyée garde tel quel, à dire à l'utilisateur avant l'envoi.
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Reserve {
+    /// Nombre exact d'éléments gardés tels quels.
+    pub nombre: usize,
+    /// Les premiers d'entre eux, sous un nom affichable (`nom_affiche`).
+    pub noms: Vec<String>,
+    /// Parties chiffrées d'un document protégé par mot de passe : recopiées sans être lues.
+    pub protege: bool,
+}
+
+/// Noms gardés dans une réserve : l'avis tient sur quelques lignes, le compte reste exact.
+const MAX_NOMS_RESERVE: usize = 5;
+
+impl Reserve {
+    pub fn est_vide(&self) -> bool {
+        self.nombre == 0 && !self.protege
+    }
+
+    /// Note un élément gardé tel quel. Une entrée de dossier (« word/embeddings/ ») n'en est pas un.
+    fn noter(&mut self, nom: &str) {
+        if nom.ends_with('/') {
+            return;
+        }
+        self.nombre += 1;
+        if self.noms.len() < MAX_NOMS_RESERVE {
+            self.noms.push(nom_affiche(nom));
+        }
+    }
+}
+
+/// Caractère qui change l'affichage d'une ligne : contrôle (retour à la ligne compris) ou marque de
+/// sens d'écriture.
+fn caractere_trompeur(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn couper(s: &str, max: usize) -> String {
+    let propre: String = s.chars().filter(|c| !caractere_trompeur(*c)).collect();
+    match propre.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &propre[..i]),
+        None => propre,
+    }
+}
+
+/// Le nom d'une entrée est choisi par l'auteur du document, et il s'affiche dans la bannière de
+/// l'app : dernier segment seulement, une seule ligne, 60 caractères au plus.
+fn nom_affiche(nom: &str) -> String {
+    let dernier = nom.trim_end_matches('/').rsplit('/').next().unwrap_or(nom);
+    couper(dernier, 60)
+}
+
+/// Même règle pour le texte d'un échec, qui peut citer des noms d'entrées.
+fn assainir_texte(s: &str) -> String {
+    couper(s, 200)
+}
+
+/// Ce que partagent tous les niveaux d'un même document.
+struct Suivi {
+    /// Octets intégrés qu'on peut encore décompresser.
+    restant: u64,
+    reserve: Reserve,
+}
+
+/// Réécrit un document ZIP : propriétés vidées, images et documents intégrés nettoyés, en-têtes neutres
+/// (`ZipNeutre`). TOUJOURS réécrit, même sans propriété à vider : dates, commentaires et identifiants
+/// des entrées sont déjà des métadonnées.
+fn nettoyer_zip<R: Read + Seek, W: Write>(mut zin: zip::ZipArchive<R>, sortie: W, kind: ZipDoc, suivi: &mut Suivi, niveau: u8) -> Result<W, Echec> {
+    let mut zout = ZipNeutre::new(sortie);
+    let chiffrees = if matches!(kind, ZipDoc::Odf) { entrees_chiffrees(&mut zin) } else { HashSet::new() };
+    suivi.reserve.protege |= !chiffrees.is_empty();
     for i in 0..zin.len() {
-        let name = zin
-            .by_index_raw(i)
-            .map_err(|e| e.to_string())?
-            .name()
-            .to_string();
-        // Les noms de parties OPC sont insensibles à la casse : comparer en minuscules.
-        let bas = name.to_ascii_lowercase();
-        // Images intégrées : une photo insérée garde son EXIF/GPS d'origine. Les nettoyeurs
-        // d'image du module s'appliquent (audit 2026-11 : on les copiait sans les ouvrir, et le
-        // document était pourtant annoncé « nettoyé »).
-        if ["word/media/", "ppt/media/", "xl/media/", "pictures/"].iter().any(|p| bas.starts_with(p)) {
-            if let Some(propre) = nettoyer_image_integree(&mut zin, i, &mut media_restant)? {
-                zout.start_file(
-                    name,
-                    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-                )
-                .map_err(|e| e.to_string())?;
-                zout.write_all(&propre).map_err(|e| e.to_string())?;
-                changed = true;
-                continue;
-            }
-        }
-        let replacement = match kind {
-            ZipDoc::Ooxml => match bas.as_str() {
-                "docprops/core.xml" => Some(BLANK_CORE),
-                "docprops/app.xml" => Some(BLANK_APP),
-                "docprops/custom.xml" => Some(BLANK_CUSTOM),
-                // Propriétés « cœur » écrites par System.IO.Packaging / le SDK Open XML, à un
-                // autre emplacement que docProps/core.xml (désigné par _rels/.rels).
-                p if p.starts_with("package/services/metadata/core-properties/") && p.ends_with(".psmdcp") => {
-                    Some(BLANK_CORE)
+        let e = zin.by_index_raw(i).map_err(|e| e.to_string())?;
+        let (brut, drapeaux) = (e.name_raw().to_vec(), e.flags().as_u16());
+        let nom = e.name().map_err(|e| e.to_string())?.to_string();
+        drop(e);
+        let bas = nom.to_ascii_lowercase();
+        if chiffrees.contains(&bas) {
+            zout.recopier(zin.by_index_raw(i).map_err(|e| e.to_string())?)?;
+        } else if let Some(xml) = kind.blanc(&bas) {
+            zout.stocker(&brut, drapeaux, xml.as_bytes())?;
+        } else {
+            let propre = match nettoyer_partie(&mut zin, i, &nom, kind, suivi, niveau) {
+                // Ne se lit pas, ou refusé par son nettoyeur : recopié tel quel et nommé. Une borne arrête tout.
+                Err(Echec::Illisible(_)) => {
+                    suivi.reserve.noter(&nom);
+                    None
                 }
-                _ => None,
-            },
-            ZipDoc::Odf => match bas.as_str() {
-                "meta.xml" => Some(BLANK_ODF_META),
-                "settings.xml" => Some(BLANK_ODF_SETTINGS),
-                _ => None,
-            },
-        };
-        match replacement {
-            Some(xml) => {
-                // Remplacer (et non retirer) : l'entrée reste référencée par
-                // [Content_Types].xml / manifest.xml, la retirer casserait le document.
-                zout.start_file(name, zip::write::SimpleFileOptions::default())
-                    .map_err(|e| e.to_string())?;
-                zout.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
-                changed = true;
-            }
-            None => {
-                let entry = zin.by_index_raw(i).map_err(|e| e.to_string())?;
-                zout.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                r => r?,
+            };
+            match propre {
+                Some(propre) => zout.stocker(&brut, drapeaux, &propre)?,
+                None => zout.recopier(zin.by_index_raw(i).map_err(|e| e.to_string())?)?,
             }
         }
     }
-    zout.finish().map_err(|e| e.to_string())?;
-    Ok(changed)
+    Ok(zout.finir()?)
 }
 
-/// Plafond d'une image intégrée décompressée (le déclaré peut mentir : on borne la LECTURE).
-const MAX_MEDIA_ENTRY: u64 = 64 * 1024 * 1024;
+/// Entrées d'un ODF protégé par mot de passe, en minuscules : chacune est chiffrée à part, et
+/// `META-INF/manifest.xml` dit lesquelles. Les remplacer rendrait le document illisible.
+fn entrees_chiffrees<R: Read + Seek>(zin: &mut zip::ZipArchive<R>) -> HashSet<String> {
+    let mut octets = Vec::new();
+    if let Ok(e) = zin.by_name("META-INF/manifest.xml") {
+        let _ = e.take(MAX_MANIFESTE).read_to_end(&mut octets); // illisible : aucune entrée chiffrée connue
+    }
+    let xml = String::from_utf8_lossy(&octets);
+    xml.split("file-entry")
+        .filter(|f| f.contains("encryption-data"))
+        .filter_map(|f| {
+            // full-path="…" ou full-path='…', espaces permis autour du « = ».
+            let reste = f.split_once("full-path")?.1.trim_start().strip_prefix('=')?.trim_start();
+            let guillemet = reste.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            Some(reste[1..].split_once(guillemet)?.0.to_ascii_lowercase())
+        })
+        .collect()
+}
 
-/// Octets nettoyés d'une image intégrée à un document, `None` si rien à changer ou si le format
-/// n'a pas de nettoyeur. Une image illisible ou démesurée est une ERREUR (le document est alors
-/// envoyé tel quel AVEC un avertissement visible) : jamais « nettoyé » à tort.
-fn nettoyer_image_integree(
-    zin: &mut zip::ZipArchive<fs::File>,
-    i: usize,
-    restant: &mut u64,
-) -> Result<Option<Vec<u8>>, String> {
-    use std::io::Read;
+const MAX_MANIFESTE: u64 = 4 * 1024 * 1024;
+/// Plafond d'un élément intégré décompressé (le déclaré peut mentir : on borne la LECTURE).
+const MAX_MEDIA_ENTRY: u64 = 64 * 1024 * 1024;
+/// Documents dans un document dans un document : au-delà, recopié tel quel et signalé.
+const MAX_NIVEAU: u8 = 2;
+
+/// Lit une entrée entière, dans les bornes : 64 Mio par entrée, et le budget du document.
+fn lire_borne<R: Read>(mut e: zip::read::ZipFile<'_, R>, mut b: Vec<u8>, nom: &str, suivi: &mut Suivi) -> Result<Vec<u8>, Echec> {
+    let trop = || Echec::Borne(format!("élément intégré trop volumineux : {}", nom_affiche(nom)));
+    if e.size() > MAX_MEDIA_ENTRY || e.size() > suivi.restant {
+        return Err(trop());
+    }
+    // Réserver d'après le déclaré, mais 1 Mio au plus : le déclaré peut mentir (au fuzzing, un
+    // document de 960 octets annonçait 16 Mio et les faisait allouer). Le Vec grandit ensuite au
+    // rythme des octets RÉELLEMENT décompressés, et `take` borne la lecture.
+    b.reserve(e.size().min(1 << 20) as usize);
+    let deja = b.len() as u64;
+    let lu = e.by_ref().take(MAX_MEDIA_ENTRY + 1 - deja).read_to_end(&mut b);
+    if b.len() as u64 > MAX_MEDIA_ENTRY || b.len() as u64 > suivi.restant {
+        return Err(trop());
+    }
+    // Décompté même quand la lecture échoue : l'élément est alors recopié, et le document continue.
+    suivi.restant -= b.len() as u64;
+    lu.map_err(|er| format!("{} : {er}", nom_affiche(nom)))?;
+    Ok(b)
+}
+
+/// Parties hors docProps qui portent des métadonnées, puis éléments incorporés.
+fn nettoyer_partie<R: Read + Seek>(zin: &mut zip::ZipArchive<R>, i: usize, nom: &str, kind: ZipDoc, suivi: &mut Suivi, niveau: u8) -> Result<Option<Vec<u8>>, Echec> {
+    let bas = nom.to_ascii_lowercase();
+    if bas.ends_with('/') {
+        return Ok(None);
+    }
+    let chemin = format!("/{bas}");
+    match kind {
+        ZipDoc::Ooxml => {
+            // Chemin complet du classeur, donc nom du compte Windows : attribut url de x15ac:absPath.
+            if bas == "xl/workbook.xml" {
+                let b = lire_borne(zin.by_index(i).map_err(|e| e.to_string())?, Vec::new(), nom, suivi)?;
+                return Ok(vider_attribut(&b, b"absPath", b"url"));
+            }
+            // Imprimante (DEVMODE), auteurs des modifications, chemin du modèle : gardés tels quels
+            // et signalés. Les modifier sans Office pour vérifier que le document s'ouvre encore,
+            // c'est risquer de le casser.
+            if chemin.contains("/printersettings/") || bas.starts_with("ppt/changesinfos/") {
+                suivi.reserve.noter(nom);
+                return Ok(None);
+            }
+            if bas == "word/_rels/settings.xml.rels" {
+                let b = lire_borne(zin.by_index(i).map_err(|e| e.to_string())?, Vec::new(), nom, suivi)?;
+                if b.windows(16).any(|w| w == b"attachedTemplate") {
+                    suivi.reserve.noter(nom);
+                }
+                return Ok(None);
+            }
+        }
+        ZipDoc::Odf => {
+            // Versions antérieures complètes du document, et la liste de leurs auteurs.
+            if bas.starts_with("versions/") || bas == "versionlist.xml" {
+                suivi.reserve.noter(nom);
+                return Ok(None);
+            }
+            // Réglages d'un sous-document : la zone visible d'un tableau, la taille d'une formule.
+            if bas.ends_with("/settings.xml") {
+                let b = lire_borne(zin.by_index(i).map_err(|e| e.to_string())?, Vec::new(), nom, suivi)?;
+                return Ok(retirer_reglages_identifiants(&b));
+            }
+        }
+    }
+    nettoyer_integre(zin, i, nom, &bas, suivi, niveau)
+}
+
+/// Ce que dit le début d'un élément incorporé.
+enum Suite {
+    Nettoyer(Cleaner),
+    Document,
+    /// EMF ou SVM : sans métadonnées, sauf s'il contient une photo.
+    Metafichier,
+    Rien,
+    Reserve,
+}
+
+/// Octets nettoyés d'un élément intégré, `None` s'il est recopié tel quel. Une photo insérée garde
+/// son EXIF/GPS, le classeur d'un graphique PowerPoint est un .xlsx complet avec son auteur. Ce qui
+/// n'a pas de nettoyeur, ou ne se laisse ni lire ni nettoyer, est recopié et noté dans la réserve
+/// (`nettoyer_zip`) ; seules les bornes de taille et une archive piégée font abandonner le document.
+fn nettoyer_integre<R: Read + Seek>(zin: &mut zip::ZipArchive<R>, i: usize, nom: &str, bas: &str, suivi: &mut Suivi, niveau: u8) -> Result<Option<Vec<u8>>, Echec> {
+    let chemin = format!("/{bas}");
+    let segment = bas.rsplit('/').next().unwrap_or(bas);
+    // Objet OLE d'un ODF : « Object 1 » à la racine ou dans un sous-document.
+    let objet_odf = segment.starts_with("object ") && !chemin.contains("/objectreplacements/");
+    let document = segment.rsplit_once('.').is_some_and(|(_, ext)| extension_document(ext));
+    let dossier = ["/media/", "/embeddings/", "/pictures/", "/objectreplacements/"].iter().any(|d| chemin.contains(d));
+    if !(document || objet_odf || dossier || bas.contains("thumbnail")) {
+        return Ok(None);
+    }
     let mut e = zin.by_index(i).map_err(|e| e.to_string())?;
-    let nom = e.name().to_string();
-    if e.size() > MAX_MEDIA_ENTRY || e.size() > *restant {
-        return Err(format!("image intégrée trop volumineuse : {nom}"));
-    }
-    let mut b = Vec::with_capacity(e.size() as usize);
-    e.by_ref().take(MAX_MEDIA_ENTRY + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
-    if b.len() as u64 > MAX_MEDIA_ENTRY {
-        return Err(format!("image intégrée trop volumineuse : {nom}"));
-    }
-    *restant = restant.saturating_sub(b.len() as u64);
-    let cleaner: Cleaner = match sniff_bytes(&b[..b.len().min(SNIFF_LEN)]) {
-        Some(Magic::Jpeg) => clean_jpeg,
-        Some(Magic::Png) => clean_png,
-        Some(Magic::Webp) => clean_webp,
-        Some(Magic::Gif) => clean_gif,
-        _ => return Ok(None),
+    let mut tete = Vec::with_capacity(SNIFF_LEN);
+    e.by_ref().take(SNIFF_LEN as u64).read_to_end(&mut tete).map_err(|er| format!("{} : {er}", nom_affiche(nom)))?;
+    let suite = match sniff_bytes(&tete) {
+        Some(Magic::Jpeg) => Suite::Nettoyer(clean_jpeg),
+        Some(Magic::Png) => Suite::Nettoyer(clean_png),
+        Some(Magic::Webp) => Suite::Nettoyer(clean_webp),
+        Some(Magic::Gif) => Suite::Nettoyer(clean_gif),
+        Some(Magic::Wav) => Suite::Nettoyer(clean_wav),
+        Some(Magic::Mp3) => Suite::Nettoyer(clean_mp3),
+        Some(Magic::Zip) => Suite::Document,
+        // Photo TIFF ou HEIF, vidéo, son FLAC ou OGG, PDF, objet OLE (souvent un .doc ou un .xls complet).
+        Some(Magic::SansNettoyeur | Magic::Heif | Magic::Mp4 | Magic::Pdf | Magic::Ole) => Suite::Reserve,
+        None if tete.is_empty() || bitmap_ou_wmf(&tete) => Suite::Rien,
+        None if emf_ou_svm(&tete) => Suite::Metafichier,
+        // Dessin SVG (nom de fichier, chemin, auteur), format inconnu…
+        None => Suite::Reserve,
     };
-    cleaner(&b).map_err(|er| format!("image intégrée illisible ({nom}) : {er}"))
+    match suite {
+        Suite::Rien => return Ok(None),
+        Suite::Reserve => {
+            suivi.reserve.noter(nom);
+            return Ok(None);
+        }
+        _ => {}
+    }
+    let b = lire_borne(e, tete, nom, suivi)?;
+    let propre = match suite {
+        Suite::Nettoyer(cleaner) => cleaner(&b).map_err(Echec::Illisible),
+        Suite::Metafichier if contient_photo(&b) => Err(Echec::Illisible("photo incorporée".into())),
+        Suite::Document => match ouvrir(std::io::Cursor::new(b)) {
+            Ok((z, Nature::Document(kind))) if niveau < MAX_NIVEAU => nettoyer_zip(z, Vec::new(), kind, suivi, niveau + 1).map(Some),
+            // Signé (le réécrire casserait sa signature), trop profond, ou ZIP d'un autre genre.
+            Ok(_) => Err(Echec::Illisible("document non réécrit".into())),
+            Err(er) => Err(er),
+        },
+        _ => Ok(None),
+    };
+    propre.map_err(|e| match e {
+        Echec::Borne(m) => Echec::Borne(format!("{} : {m}", nom_affiche(nom))),
+        illisible => illisible,
+    })
+}
+
+/// BMP, WMF : images sans emplacement pour des métadonnées.
+fn bitmap_ou_wmf(h: &[u8]) -> bool {
+    h.starts_with(b"BM") || h.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) || h.starts_with(&[1, 0, 9, 0]) || h.starts_with(&[2, 0, 9, 0])
+}
+
+/// EMF (type 1, signature « EMF » à l'octet 40) ou métafichier StarView de LibreOffice.
+fn emf_ou_svm(h: &[u8]) -> bool {
+    (h.len() >= 44 && h[..4] == [1, 0, 0, 0] && &h[40..44] == b" EMF") || h.starts_with(b"VCLMTF")
+}
+
+/// Un dessin GDI+ (EMF+) ou un SVM peut garder la photo d'origine entière, EXIF et GPS compris.
+fn contient_photo(b: &[u8]) -> bool {
+    b.windows(3).any(|w| w == [0xFF, 0xD8, 0xFF]) || b.windows(PNG_SIG.len()).any(|w| w == PNG_SIG)
+}
+
+/// Positions (début, fin exclue) des balises ouvrantes dont le nom local est `local` (préfixe
+/// d'espace de noms quelconque). Linéaire : la fin de balise trouvée sert à tous les « < » qui la
+/// précèdent, et la lecture d'un nom s'arrête au « < » suivant (un nom n'en contient jamais). Les
+/// balises rendues ne se recouvrent pas : les relire une à une reste linéaire.
+fn balises(xml: &[u8], local: &[u8]) -> Vec<(usize, usize)> {
+    let mut trouvees = Vec::new();
+    let mut i = 0;
+    let mut fin = 0;
+    while let Some(p) = xml[i..].iter().position(|c| *c == b'<').map(|p| p + i) {
+        if fin <= p {
+            let Some(f) = xml[p..].iter().position(|c| *c == b'>').map(|n| p + n + 1) else { break };
+            fin = f;
+        }
+        let bout = xml[p + 1..fin].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'<')).map_or(fin, |n| p + 1 + n);
+        let nom = &xml[p + 1..bout];
+        let nom_local = nom.rsplit(|c| *c == b':').next().unwrap_or(nom);
+        if xml[bout] != b'<' && nom_local == local {
+            trouvees.push((p, fin));
+            i = fin; // les « < » d'ici là appartiennent à cette balise
+        } else {
+            i = p + 1;
+        }
+    }
+    trouvees
+}
+
+/// Valeur (position dans `balise`) de l'attribut de nom local `local`.
+fn valeur_attribut(balise: &[u8], local: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut i = 0;
+    while let Some(p) = balise[i..].windows(local.len()).position(|w| w == local).map(|p| p + i) {
+        i = p + 1;
+        let avant = balise.get(p.wrapping_sub(1)).copied().unwrap_or(b'<');
+        if !(avant.is_ascii_whitespace() || avant == b':') {
+            continue;
+        }
+        let mut j = p + local.len();
+        while balise.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        if balise.get(j) != Some(&b'=') {
+            continue;
+        }
+        j += 1;
+        while balise.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        let guillemet = *balise.get(j).filter(|c| **c == b'"' || **c == b'\'')?;
+        let fin = balise[j + 1..].iter().position(|c| *c == guillemet)? + j + 1;
+        return Some(j + 1..fin);
+    }
+    None
+}
+
+/// Vide la valeur de l'attribut `attribut` des balises `local` ; `None` s'il n'y avait rien à vider.
+fn vider_attribut(xml: &[u8], local: &[u8], attribut: &[u8]) -> Option<Vec<u8>> {
+    let mut sortie = Vec::with_capacity(xml.len());
+    let mut copie = 0;
+    for (debut, fin) in balises(xml, local) {
+        if let Some(v) = valeur_attribut(&xml[debut..fin], attribut).filter(|v| !v.is_empty()) {
+            sortie.extend_from_slice(&xml[copie..debut + v.start]);
+            copie = debut + v.end;
+        }
+    }
+    (copie > 0).then(|| [sortie.as_slice(), &xml[copie..]].concat())
+}
+
+/// Réglages d'un sous-document ODF : retire les `config:config-item` d'impression (nom, DEVMODE)
+/// et de suivi (Rsid), garde le reste. `PrinterIndependentLayout` reste : c'est un choix de mise en
+/// page, sans rien d'identifiant, et l'enlever pourrait déplacer le texte.
+fn retirer_reglages_identifiants(xml: &[u8]) -> Option<Vec<u8>> {
+    let identifiant = |nom: &[u8]| {
+        let contient = |a: &[u8]| nom.windows(a.len()).any(|w| w == a);
+        (contient(b"Printer") && nom != b"PrinterIndependentLayout") || contient(b"Rsid")
+    };
+    // Un config-item ne contient que du texte : sa balise fermante est la suivante.
+    let fermante = |de: usize| {
+        let p = de + xml[de..].windows(2).position(|w| w == b"</")?;
+        Some(p + xml[p..].iter().position(|c| *c == b'>')? + 1)
+    };
+    let mut plus_de_fermante = false; // cherchée une fois jusqu'au bout du texte, pas une par réglage
+    let mut sortie = Vec::with_capacity(xml.len());
+    let mut copie = 0;
+    for (debut, fin_ouvrante) in balises(xml, b"config-item") {
+        if debut < copie {
+            continue;
+        }
+        let balise = &xml[debut..fin_ouvrante];
+        let Some(nom) = valeur_attribut(balise, b"name").map(|v| &balise[v]) else { continue };
+        if !identifiant(nom) {
+            continue;
+        }
+        let fin = if balise.ends_with(b"/>") {
+            fin_ouvrante
+        } else if let Some(fin) = (!plus_de_fermante).then(|| fermante(fin_ouvrante)).flatten() {
+            fin
+        } else {
+            plus_de_fermante = true;
+            continue;
+        };
+        sortie.extend_from_slice(&xml[copie..debut]);
+        copie = fin;
+    }
+    (copie > 0).then(|| [sortie.as_slice(), &xml[copie..]].concat())
 }
 
 // ---- Tests (fichiers synthétiques : la logique octet-par-octet est sensible) ----
+
+#[cfg(test)]
+#[path = "meta_fuzz.rs"]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {
@@ -1322,6 +1880,35 @@ mod tests {
         }
     }
 
+    /// Couche 7 : la copie nettoyée (en clair dans %TEMP%) ne survit ni à l'envoi, ni à l'app.
+    #[test]
+    fn p7_la_copie_nettoyee_disparait_avec_l_envoi() {
+        let src = docx_audit("p7_copie.docx", true, b"");
+        let nettoyer = || match prepare(&src) {
+            Prep::Cleaned(c) => c,
+            _ => panic!("Cleaned attendu"),
+        };
+        let c = nettoyer();
+        let chemin = c.as_ref().to_path_buf();
+        // Pendant l'envoi : plusieurs tranches la lisent à la fois, la purge ne peut pas l'enlever.
+        let lectures = [fs::File::open(&chemin).unwrap(), fs::File::open(&chemin).unwrap()];
+        #[cfg(windows)]
+        assert!(fs::remove_file(&chemin).is_err() && fs::write(&chemin, b"x").is_err());
+        drop(lectures);
+        drop(c);
+        assert!(!chemin.exists(), "envoi fini");
+
+        // App tuée : Windows ferme la poignée, et rien d'autre ne s'exécute.
+        #[cfg(windows)]
+        {
+            let mut c = nettoyer();
+            let chemin = c.as_ref().to_path_buf();
+            drop(c.poignee.take());
+            assert!(!chemin.exists(), "supprimée par Windows");
+        }
+        let _ = fs::remove_file(src);
+    }
+
     fn docx_audit(nom: &str, avec_app: bool, image: &[u8]) -> std::path::PathBuf {
         use std::io::Write;
         let src = dossier_audit().join(nom);
@@ -1341,6 +1928,267 @@ mod tests {
         w.write_all(b"<w:document>texte</w:document>").unwrap();
         w.finish().unwrap();
         src
+    }
+
+    /// Docx dont deux noms d'entrées ne sont pas de l'UTF-8 : « QQQ » devient 0x82 0x82 0x82,
+    /// soit « ééé » en CP437 (sans le drapeau UTF-8, un lecteur décode le nom en CP437).
+    fn docx_noms_non_utf8(nom: &str) -> std::path::PathBuf {
+        use std::io::Write;
+        let src = dossier_audit().join(nom);
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend(seg(0xE1, b"Exif\0\0GPS-SECRET"));
+        jpg.extend(seg(0xDA, &[1, 2]));
+        jpg.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        let mut w = zip::ZipWriter::new(fs::File::create(&src).unwrap());
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", o).unwrap();
+        w.write_all(b"<Types/>").unwrap();
+        w.start_file("docProps/app.xml", o).unwrap();
+        w.write_all(b"<Properties><Application>X</Application></Properties>").unwrap();
+        w.start_file("word/media/QQQ.jpeg", o).unwrap();
+        w.write_all(&jpg).unwrap();
+        w.start_file("word/QQQ.xml", o).unwrap();
+        w.write_all(b"<w:document>texte</w:document>").unwrap();
+        w.finish().unwrap();
+        let mut octets = fs::read(&src).unwrap();
+        let positions: Vec<usize> = octets.windows(3).enumerate().filter(|(_, f)| *f == b"QQQ").map(|(i, _)| i).collect();
+        assert_eq!(positions.len(), 4, "en-têtes locaux et répertoire central : 4 occurrences attendues");
+        for i in positions {
+            octets[i..i + 3].copy_from_slice(&[0x82, 0x82, 0x82]);
+        }
+        fs::write(&src, octets).unwrap();
+        src
+    }
+
+    /// T3 (design v0.39 §8, étape 3) : un nom d'entrée non UTF-8 ne fait ni paniquer ni perdre
+    /// d'entrée. Caractérisation : zip 9.9.0 décode ces noms en CP437 et ne renvoie jamais
+    /// d'erreur depuis `ZipFile::name()`, donc le cas « nom invalide → Failed » n'existe pas.
+    #[test]
+    fn t3_un_docx_aux_noms_non_utf8_se_nettoie_sans_perte() {
+        use std::io::Read;
+        let src = docx_noms_non_utf8("noms_cp437.docx");
+        let Prep::Cleaned(tmp) = prepare(&src) else { panic!("Cleaned attendu") };
+        let mut z = zip::ZipArchive::new(fs::File::open(&tmp).unwrap()).unwrap();
+        assert_eq!(z.len(), 4, "aucune entrée perdue");
+        let mut contenus = Vec::new();
+        for i in 0..z.len() {
+            let mut e = z.by_index(i).unwrap();
+            assert!(e.name_raw().ends_with(b".xml") || e.name_raw().ends_with(b".jpeg"));
+            let mut v = Vec::new();
+            e.read_to_end(&mut v).unwrap();
+            contenus.push(v);
+        }
+        assert!(contenus.iter().any(|c| c.windows(5).any(|w| w == b"texte")), "contenu intact");
+        assert!(!contenus.iter().any(|c| c.windows(10).any(|w| w == b"GPS-SECRET")), "EXIF retiré");
+        assert!(!contenus.iter().any(|c| c.windows(13).any(|w| w == b"<Application>")), "app.xml vidé");
+        let _ = fs::remove_file(tmp);
+        let _ = fs::remove_file(src);
+    }
+
+    fn contient(o: &[u8], aiguille: &[u8]) -> bool {
+        o.windows(aiguille.len()).any(|w| w == aiguille)
+    }
+
+    fn jpeg_gps() -> Vec<u8> {
+        [[0xFF, 0xD8].as_slice(), &seg(0xE1, b"Exif\0\0SECRET-GPS"), &seg(0xDA, &[1, 2]), &[0x12, 0xFF, 0xD9]].concat()
+    }
+
+    /// Document dont CHAQUE entrée porte une date, un commentaire, un identifiant Unix (0x7875) et des
+    /// dates NTFS (0x000A), et l'archive un commentaire. Tout est stocké, sauf `content.xml`.
+    fn archive_bavarde(entrees: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (nom, octets) in entrees {
+            let methode = if nom.ends_with("content.xml") { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
+            let mut o = zip::write::FullFileOptions::default()
+                .compression_method(methode)
+                .last_modified_time(zip::DateTime::from_date_and_time(2023, 11, 17, 13, 25, 26).unwrap())
+                .with_file_comment("SECRET-NOTE");
+            // Identifiants provisoires : la crate réserve les vrais, posés plus bas.
+            o.add_extra_field(0xBEE1, b"\x01\x04SEC1\x04SEC2", false).unwrap();
+            o.add_extra_field(0xBEE2, b"\0\0\0\0\x01\0\x18\0SECRET-DATES-NTFS-24-OCT", false).unwrap();
+            z.start_file(*nom, o).unwrap();
+            z.write_all(octets).unwrap();
+        }
+        z.set_comment("SECRET-ARCHIVE").unwrap();
+        let mut v = z.finish().unwrap().into_inner();
+        for (provisoire, vrai) in [([0xE1, 0xBE], [0x75, 0x78]), ([0xE2, 0xBE], [0x0A, 0])] {
+            for i in 0..v.len() - 1 {
+                if v[i..i + 2] == provisoire {
+                    v[i..i + 2].copy_from_slice(&vrai);
+                }
+            }
+        }
+        v
+    }
+
+    /// Passe `octets` par `prepare` sous ce nom ; rend la copie nettoyée, sans marque ni date DOS.
+    fn nettoyer_sans_reste(nom: &str, octets: &[u8]) -> Vec<u8> {
+        let src = dossier_audit().join(nom);
+        fs::write(&src, octets).unwrap();
+        let r = prepare(&src);
+        let _ = fs::remove_file(&src);
+        let Prep::Cleaned(t) = r else { panic!("{nom} : Cleaned attendu") };
+        let v = fs::read(&t).unwrap();
+        for marque in [b"SECRET".as_slice(), b"SEC1", &[0x2D, 0x6B, 0x71, 0x57]] {
+            assert!(contient(octets, marque), "{nom} : le test ne prouverait rien");
+            assert!(!contient(&v, marque), "{nom} : reste {:?}", String::from_utf8_lossy(marque));
+        }
+        v
+    }
+
+    /// Dates, commentaires et identifiants des ENTRÉES : aucun document n'y échappe, même sans la
+    /// moindre propriété à vider (il partait « rien à changer », ou « nettoyé » avec ses dates).
+    #[test]
+    fn un_document_nettoye_ne_garde_ni_date_ni_commentaire_ni_identifiant_d_archive() {
+        use std::io::Read;
+        let odt = b"application/vnd.oasis.opendocument.text".as_slice();
+        for (nom, entrees) in [
+            ("bavard.docx", vec![("[Content_Types].xml", b"<Types/>".as_slice()), ("word/", b""), ("word/\u{e9}t\u{e9}/content.xml", b"<w:document>texte texte texte</w:document>")]),
+            ("bavard.odt", vec![("mimetype", odt), ("content.xml", b"<office:document-content>bonjour bonjour</office:document-content>")]),
+        ] {
+            let v = nettoyer_sans_reste(nom, &archive_bavarde(&entrees));
+            let mut z = zip::ZipArchive::new(std::io::Cursor::new(&v)).unwrap();
+            assert_eq!(z.len(), entrees.len());
+            for (i, (entree, octets)) in entrees.iter().enumerate() {
+                let mut e = z.by_index(i).unwrap();
+                assert_eq!(e.name().unwrap(), *entree, "noms et ordre gardés");
+                assert_eq!(e.flags().as_u16(), if entree.is_ascii() { 0 } else { 0x0800 }, "{entree} : nom annoncé en UTF-8");
+                let mut lu = Vec::new();
+                e.read_to_end(&mut lu).unwrap(); // la crate vérifie ici la somme de contrôle
+                assert_eq!(&lu, octets, "{nom}, {entree} : contenu intact");
+            }
+            // Un ODF commence par son type, stocké, sans champ extra : c'est là qu'on le reconnaît.
+            assert!(nom != "bavard.odt" || (&v[30..38] == b"mimetype" && v[38..].starts_with(odt)));
+        }
+    }
+
+    /// Le classeur d'un graphique PowerPoint est un .xlsx complet, avec son auteur.
+    #[test]
+    fn les_documents_et_images_incorpores_sont_nettoyes_ou_qu_ils_soient() {
+        let types = ("[Content_Types].xml", b"<Types/>".as_slice());
+        let core = ("docProps/core.xml", b"<dc:creator>SECRET-AUTEUR</dc:creator>".as_slice());
+        let corps = ("word/document.xml", b"<w:document/>".as_slice());
+        let emboiter = |nom: &str, dedans: &[u8]| archive_bavarde(&[types, core, corps, (nom, dedans)]);
+        let xlsx = emboiter("docProps/thumbnail.jpeg", &jpeg_gps());
+        let pptx = emboiter("ppt/embeddings/Microsoft_Excel_Sheet1.xlsx", &xlsx);
+        let docx = emboiter("word/embeddings/Microsoft_PowerPoint_Presentation.pptx", &pptx);
+        let v = nettoyer_sans_reste("emboite.docx", &docx);
+        assert!(contient(&v, b"ppt/embeddings/Microsoft_Excel_Sheet1.xlsx") && contient(&v, b"docProps/thumbnail.jpeg"), "rien de perdu");
+        // Au-delà de trois niveaux, le quatrième part tel quel, et cela se voit.
+        let src = dossier_audit().join("trop_emboite.docx");
+        fs::write(&src, emboiter("word/embeddings/a.docx", &docx)).unwrap();
+        let Prep::Cleaned(c) = prepare(&src) else { panic!("Cleaned attendu") };
+        assert_eq!((c.reserve.nombre, c.reserve.noms.as_slice()), (1, ["Microsoft_Excel_Sheet1.xlsx".to_string()].as_slice()));
+        let _ = fs::remove_file(&src);
+        // Sous-documents d'un ODF (graphique, classeur) et étiquette de confidentialité d'un docx.
+        nettoyer_sans_reste("objet.odt", &archive_bavarde(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("Object 1/meta.xml", b"<office:meta>SECRET-AUTEUR</office:meta>"),
+            ("Object 1/settings.xml", b"<office:settings><config:config-item config:name=\"PrinterName\">SECRET-IMPRIMANTE</config:config-item></office:settings>"),
+            ("Object 1/Pictures/a.jpg", &jpeg_gps()),
+        ]));
+        let v = nettoyer_sans_reste("etiquette.docx", &archive_bavarde(&[
+            types,
+            ("docMetadata/LabelInfo.xml", b"<clbl:label siteId=\"SECRET-ORGANISATION\"/>"),
+            ("word/media/\u{e9}.jpeg", &jpeg_gps()),
+        ]));
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(&v)).unwrap();
+        assert_eq!(z.by_index(2).unwrap().flags().as_u16(), 0x0800, "nom d'une image nettoyée, annoncé en UTF-8");
+    }
+
+    /// Une photo TIFF ou un objet OLE gardent leurs métadonnées : le document est nettoyé autour, et
+    /// l'utilisateur le sait.
+    #[test]
+    fn un_element_incorpore_sans_nettoyeur_est_signale() {
+        let nettoyer = |nom: &str, v: &[u8]| {
+            let p = dossier_audit().join(nom);
+            fs::write(&p, v).unwrap();
+            let Prep::Cleaned(c) = prepare(&p) else { panic!("{nom} : Cleaned attendu") };
+            fs::remove_file(&p).unwrap();
+            c.reserve.noms.clone()
+        };
+        let ole = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".as_slice();
+        let mp4 = [mp4_box(b"ftyp", b"isom\0\0\0\x01isom"), mp4_box(b"mdat", &[5u8; 8])].concat();
+        let types = ("[Content_Types].xml", b"<Types/>".as_slice());
+        let mime = ("mimetype", b"application/vnd.oasis.opendocument.text".as_slice());
+        for (ext, nom, octets, affiche) in [
+            ("docx", "word/media/image1.tiff", b"II*\0\x08\0\0\0GPS".as_slice(), "image1.tiff"),
+            ("pptx", "ppt/media/media1.mp4", &mp4, "media1.mp4"),
+            ("docx", "word/embeddings/oleObject1.bin", ole, "oleObject1.bin"),
+            ("docx", "word/embeddings/chiffre.xlsx", ole, "chiffre.xlsx"),
+            ("odt", "Object 1", ole, "Object 1"),
+        ] {
+            let genre = if ext == "odt" { mime } else { types };
+            let doc = archive_bavarde(&[genre, (nom, octets), ("word/media/image2.jpeg", &jpeg_gps())]);
+            assert_eq!(nettoyer(&format!("reserve.{ext}"), &doc), [affiche]);
+        }
+        let xlsx = archive_bavarde(&[types, ("xl/media/a.tiff", b"II*\0\x08\0\0\0GPS")]);
+        let emboite = archive_bavarde(&[types, ("word/embeddings/a.xlsx", &xlsx)]);
+        assert_eq!(nettoyer("reserve.docx", &emboite), ["a.tiff"], "dans un classeur incorporé");
+        assert!(nettoyer("reserve.docx", &archive_bavarde(&[types, ("word/media/a.jpeg", &jpeg_gps())])).is_empty());
+    }
+
+    /// ODF protégé par mot de passe : remplacer une entrée chiffrée rendrait le document illisible, et
+    /// elle ne dit rien sans le mot de passe. Les entrées restées en clair sont nettoyées.
+    #[test]
+    fn les_entrees_chiffrees_d_un_odf_sont_gardees() {
+        let manifeste = br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+            <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+            <manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="text/xml" manifest:size="9">
+              <manifest:encryption-data manifest:checksum="x"><manifest:algorithm/></manifest:encryption-data>
+            </manifest:file-entry>
+            <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
+          </manifest:manifest>"#;
+        let p = dossier_audit().join("chiffre.odt");
+        let entrees: [(&str, &[u8]); 3] = [("settings.xml", b"\x93opaque\xff"), ("meta.xml", b"AUTEUR"), ("META-INF/manifest.xml", manifeste)];
+        fs::write(&p, archive_bavarde(&entrees)).unwrap();
+        let Prep::Cleaned(c) = prepare(&p) else { panic!("Cleaned attendu") };
+        let mut z = zip::ZipArchive::new(fs::File::open(&c).unwrap()).unwrap();
+        let mut lire = |nom: &str| {
+            let mut v = Vec::new();
+            z.by_name(nom).unwrap().read_to_end(&mut v).unwrap();
+            v
+        };
+        assert_eq!(lire("settings.xml"), b"\x93opaque\xff", "chiffrée : intacte");
+        assert_eq!(lire("meta.xml"), BLANK_ODF_META.as_bytes(), "en clair : vidée");
+        fs::remove_file(&p).unwrap();
+    }
+
+    /// Le budget d'octets décompressés est commun à tout le document, niveaux compris.
+    #[test]
+    fn les_elements_integres_partagent_un_seul_budget() {
+        let image = jpeg_gps();
+        let types = ("[Content_Types].xml", b"<Types/>".as_slice());
+        let xlsx = archive_bavarde(&[types, ("xl/media/a.jpeg", &image)]);
+        let docx = archive_bavarde(&[types, ("word/media/a.jpeg", &image), ("word/embeddings/a.xlsx", &xlsx)]);
+        let juste = (2 * image.len() + xlsx.len()) as u64;
+        for (budget, suffit) in [(juste, true), (juste - 1, false)] {
+            let mut suivi = Suivi { restant: budget, reserve: Reserve::default() };
+            let Ok((zin, Nature::Document(kind))) = ouvrir(std::io::Cursor::new(&docx)) else { panic!("docx attendu") };
+            let r = nettoyer_zip(zin, Vec::new(), kind, &mut suivi, 0);
+            assert_eq!(r.is_ok(), suffit, "budget {budget}");
+        }
+    }
+
+    /// Ce qu'on ne sait pas réécrire part tel quel, AVEC un avertissement : jamais « nettoyé ».
+    #[test]
+    fn un_document_impossible_a_reecrire_n_est_jamais_annonce_nettoye() {
+        let sain = archive_bavarde(&[("[Content_Types].xml", b"<Types/>"), ("docProps/core.xml", b"<dc:creator>X</dc:creator>"), ("word/document.xml", b"<w:document/>")]);
+        // Champs « drapeaux » et « méthode » des deux en-têtes de la première entrée.
+        let central = sain.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let src = dossier_audit().join("impossible.docx");
+        for (quoi, places, valeur) in [
+            ("chiffrée", [6, central + 8], 1u8),
+            ("plus longue que le fichier", [20, central + 22], 1), // 65 536 octets de plus annoncés
+        ] {
+            let mut v = sain.clone();
+            for p in places {
+                v[p] = valeur;
+            }
+            fs::write(&src, &v).unwrap();
+            assert!(matches!(prepare(&src), Prep::Failed(_)), "entrée {quoi}");
+        }
+        let _ = fs::remove_file(&src);
     }
 
     #[test]
@@ -1376,17 +2224,13 @@ mod tests {
 
     #[test]
     fn un_docx_a_image_illisible_n_est_jamais_annonce_nettoye() {
-        // JPEG tronqué : mieux vaut un échec VISIBLE qu'un « nettoyé » mensonger.
+        // JPEG tronqué : recopié tel quel, et nommé dans l'avertissement ; le reste est nettoyé.
         let src = docx_audit("rapport_c.docx", true, &[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, 0x00]);
         let r = prepare(&src);
         let _ = fs::remove_file(&src);
         match r {
-            Prep::Failed(_) => {}
-            Prep::Cleaned(t) => {
-                let _ = fs::remove_file(t);
-                panic!("image illisible mais document annoncé nettoyé");
-            }
-            _ => panic!("Failed (avertissement visible) attendu"),
+            Prep::Cleaned(c) => assert_eq!((c.reserve.nombre, c.reserve.noms.as_slice()), (1, ["image1.jpeg".to_string()].as_slice())),
+            _ => panic!("Cleaned avec réserve attendu"),
         }
     }
 
@@ -1767,7 +2611,7 @@ mod tests {
             w.write_all(b"<w:document>hello</w:document>").unwrap();
             w.finish().unwrap();
         }
-        match clean_zip_doc(&src, fs::metadata(&src).unwrap().len(), ZipDoc::Ooxml) {
+        match clean_zip_doc(&src, fs::metadata(&src).unwrap().len()) {
             Prep::Cleaned(tmp) => {
                 let mut z = zip::ZipArchive::new(fs::File::open(&tmp).unwrap()).unwrap();
                 let mut core = String::new();
@@ -1810,7 +2654,7 @@ mod tests {
             w.write_all(b"<office:document-content>bonjour</office:document-content>").unwrap();
             w.finish().unwrap();
         }
-        match clean_zip_doc(&src, fs::metadata(&src).unwrap().len(), ZipDoc::Odf) {
+        match clean_zip_doc(&src, fs::metadata(&src).unwrap().len()) {
             Prep::Cleaned(tmp) => {
                 let brut = fs::read(&tmp).unwrap();
                 let contient = |n: &[u8]| brut.windows(n.len()).any(|w| w == n);
@@ -1826,6 +2670,32 @@ mod tests {
             _ => panic!("l'odt aurait dû être nettoyé"),
         }
         let _ = fs::remove_file(src);
+    }
+
+    /// RÉGRESSION (audit 2026-11) : l'envoi attendait le sous-processus PDF sans limite ; un fichier
+    /// qui fait boucler le parseur le bloquait pour toujours. Un processus système tient ici le rôle
+    /// du parseur qui ne finit pas.
+    #[test]
+    fn po_e5_un_sous_processus_qui_ne_finit_pas_est_tue() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let commande = |secondes: &str| {
+            let mut c = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+            if cfg!(windows) {
+                c.args(["-n", secondes, "127.0.0.1"]);
+            } else {
+                c.arg(secondes);
+            }
+            c.stdout(Stdio::null());
+            c
+        };
+        let t = Instant::now();
+        let code = statut_sous(&mut commande("20"), Duration::from_millis(300)).unwrap().code();
+        assert!(t.elapsed() < Duration::from_secs(5), "attendu {:.1} s pour un délai de 0,3 s", t.elapsed().as_secs_f32());
+        // Tué : aucun des codes du nettoyeur, donc « nettoyage sauté », dit à l'utilisateur.
+        assert!(!matches!(code, Some(0 | 10..=13)), "{code:?}");
+        // Celui qui finit à temps rend son propre code.
+        assert_eq!(statut_sous(&mut commande("1"), Duration::from_secs(20)).unwrap().code(), Some(0));
     }
 
     #[test]
@@ -1944,5 +2814,639 @@ mod tests {
             _ => panic!("un MP4 avec udta doit toujours être nettoyé"),
         }
         let _ = fs::remove_file(p);
+    }
+
+    // ---- Documents Office et OpenDocument ----
+
+    const TYPES: (&str, &[u8]) = ("[Content_Types].xml", b"<Types/>");
+    const MIME_ODT: (&str, &[u8]) = ("mimetype", b"application/vnd.oasis.opendocument.text");
+    /// Partie Office : sans elle, un [Content_Types].xml ne fait qu'un paquet OPC quelconque.
+    const CORPS: (&str, &[u8]) = ("word/document.xml", b"<w:document/>");
+
+    /// Archive dont chaque entrée est STOCKÉE : une marque recopiée se voit dans les octets.
+    fn zip_stocke(entrees: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (nom, octets) in entrees {
+            if nom.ends_with('/') {
+                z.add_directory(*nom, o).unwrap();
+            } else {
+                z.start_file(*nom, o).unwrap();
+                z.write_all(octets).unwrap();
+            }
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    fn ole() -> Vec<u8> {
+        [b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".as_slice(), &[0u8; 24], b"SECRET-AUTEUR-OLE"].concat()
+    }
+
+    /// En-tête EMF minimal (88 octets, signature « EMF » à l'octet 40), suivi de `dedans`.
+    fn emf(dedans: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; 88];
+        v[0] = 1;
+        v[4] = 88;
+        v[40..44].copy_from_slice(b" EMF");
+        v.extend_from_slice(dedans);
+        v
+    }
+
+    fn preparer(nom: &str, octets: &[u8]) -> Prep {
+        // Un fichier par appel : les tests tournent ensemble, et deux d'entre eux peuvent prendre le même nom.
+        let p = dossier_audit().join(format!("t19-{}-{}-{nom}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        fs::write(&p, octets).unwrap();
+        let r = prepare(&p);
+        let _ = fs::remove_file(&p);
+        r
+    }
+
+    fn decrire(p: &Prep) -> String {
+        match p {
+            Prep::Cleaned(_) => "Cleaned".into(),
+            Prep::Untouched => "Untouched".into(),
+            Prep::Skipped(r) => format!("Skipped({r})"),
+            Prep::Failed(e) => format!("Failed({e})"),
+        }
+    }
+
+    /// (noms affichés, nombre, protégé par mot de passe) de la réserve d'une copie.
+    fn reserve_de(c: &CopieNettoyee) -> (Vec<String>, usize, bool) {
+        (c.reserve.noms.clone(), c.reserve.nombre, c.reserve.protege)
+    }
+
+    /// Copie nettoyée (octets) et sa réserve ; échoue si le document n'est pas « Cleaned ».
+    fn copie(nom: &str, octets: &[u8]) -> (Vec<u8>, (Vec<String>, usize, bool)) {
+        match preparer(nom, octets) {
+            Prep::Cleaned(c) => (fs::read(&c).unwrap(), reserve_de(&c)),
+            autre => panic!("{nom} : Cleaned attendu, obtenu {}", decrire(&autre)),
+        }
+    }
+
+    fn entree(zip_octets: &[u8], nom: &str) -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip_octets)).unwrap();
+        let mut v = Vec::new();
+        z.by_name(nom).unwrap().read_to_end(&mut v).unwrap();
+        v
+    }
+
+    #[test]
+    fn t19_d1_un_media_a_la_racine_ou_un_objet_odf_imbrique_n_echappe_plus() {
+        let (v, _) = copie("racine.docx", &zip_stocke(&[TYPES, ("word/document.xml", b"<w:document/>"), ("media/image.bin", &jpeg_gps())]));
+        assert!(!contient(&v, b"SECRET-GPS"), "photo du dossier media/ à la racine (SDK Open XML)");
+        let odt = zip_stocke(&[MIME_ODT, ("Object 1/content.xml", b"<office:document-content/>"), ("Object 1/Object 1", &ole())]);
+        assert_eq!(copie("imbrique.odt", &odt).1, (vec!["Object 1".to_string()], 1, false), "objet OLE d'un sous-document");
+        let odp = zip_stocke(&[("mimetype", b"application/vnd.oasis.opendocument.presentation"), ("Media/vacances.mp4", &[mp4_box(b"ftyp", b"isom\0\0\0\x01isom"), mp4_box(b"mdat", b"SECRET-GPS-VIDEO")].concat())]);
+        assert_eq!(copie("video.odp", &odp).1, (vec!["vacances.mp4".to_string()], 1, false), "vidéo du dossier Media/ de LibreOffice");
+    }
+
+    #[test]
+    fn t19_d2_un_media_sans_nettoyeur_est_signale_et_un_dessin_sans_metadonnees_ne_l_est_pas() {
+        let wmv = [b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C".as_slice(), b"SECRET-AUTEUR-WMV"].concat();
+        assert_eq!(copie("video.pptx", &zip_stocke(&[TYPES, ("ppt/media/media1.wmv", &wmv)])).1, (vec!["media1.wmv".to_string()], 1, false));
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><metadata>SECRET-COMPTE</metadata></svg>".as_slice();
+        assert_eq!(copie("dessin.docx", &zip_stocke(&[TYPES, ("word/media/image2.svg", svg)])).1, (vec!["image2.svg".to_string()], 1, false));
+        let sans = zip_stocke(&[
+            TYPES,
+            ("word/media/image1.emf", &emf(b"")),
+            ("word/media/image3.bmp", b"BM\x3e\0\0\0\0\0\0\0"),
+            ("word/media/image4.wmf", b"\xD7\xCD\xC6\x9A\0\0\0\0"),
+            ("docProps/thumbnail.wmf", b"\x01\0\x09\0\0\x03"),
+            ("word/media/vide.png", b""),
+        ]);
+        assert_eq!(copie("dessins.docx", &sans).1, (vec![], 0, false), "EMF, WMF, BMP et entrée vide : rien à signaler");
+    }
+
+    #[test]
+    fn t19_d3_un_odf_protege_par_mot_de_passe_est_signale_et_reste_lisible() {
+        for (quoi, attribut) in [("guillemets", "manifest:full-path=\"meta.xml\""), ("apostrophes", "manifest:full-path='meta.xml'")] {
+            let manifeste = format!(
+                "<manifest:manifest><manifest:file-entry {attribut} manifest:media-type=\"text/xml\"><manifest:encryption-data manifest:checksum=\"x\"/></manifest:file-entry></manifest:manifest>"
+            );
+            let chiffre = b"\x93\x11opaque\xff\x00".as_slice();
+            let odt = zip_stocke(&[MIME_ODT, ("meta.xml", chiffre), ("META-INF/manifest.xml", manifeste.as_bytes())]);
+            let (v, (_, nombre, protege)) = copie("protege.odt", &odt);
+            assert_eq!(entree(&v, "meta.xml"), chiffre, "{quoi} : l'entrée chiffrée est recopiée telle quelle");
+            assert!(protege && nombre == 0, "{quoi} : l'utilisateur doit savoir que rien n'a été retiré");
+        }
+    }
+
+    /// ZIP dont `n` entrées du répertoire central désignent les MÊMES octets stockés (`taille`),
+    /// après un [Content_Types].xml ordinaire. Sert aussi de graine au fuzzing (`meta_fuzz.rs`).
+    pub(super) fn zip_recouvrant(n: usize, taille: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        let mut centre = Vec::new();
+        let local = |v: &mut Vec<u8>, nom: &[u8], donnees: &[u8]| {
+            let debut = v.len() as u32;
+            let crc = crate::zip_neutre::crc32(donnees);
+            v.extend_from_slice(b"PK\x03\x04\x14\0\0\0\0\0\0\0\x21\0");
+            v.extend_from_slice(&crc.to_le_bytes());
+            v.extend_from_slice(&(donnees.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(donnees.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(nom.len() as u16).to_le_bytes());
+            v.extend_from_slice(&[0, 0]);
+            v.extend_from_slice(nom);
+            v.extend_from_slice(donnees);
+            (debut, crc, donnees.len() as u32)
+        };
+        let central = |centre: &mut Vec<u8>, nom: &[u8], (debut, crc, l): (u32, u32, u32)| {
+            centre.extend_from_slice(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\x21\0");
+            centre.extend_from_slice(&crc.to_le_bytes());
+            centre.extend_from_slice(&l.to_le_bytes());
+            centre.extend_from_slice(&l.to_le_bytes());
+            centre.extend_from_slice(&(nom.len() as u16).to_le_bytes());
+            centre.extend_from_slice(&[0; 12]);
+            centre.extend_from_slice(&debut.to_le_bytes());
+            centre.extend_from_slice(nom);
+        };
+        let types = local(&mut v, b"[Content_Types].xml", b"<Types/>");
+        let partage = local(&mut v, b"xl/f.bin", &vec![0u8; taille]);
+        central(&mut centre, b"[Content_Types].xml", types);
+        for i in 0..n {
+            central(&mut centre, format!("xl/f{i:05}.bin").as_bytes(), partage);
+        }
+        let debut_centre = v.len() as u32;
+        v.extend_from_slice(&centre);
+        v.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        v.extend_from_slice(&((n + 1) as u16).to_le_bytes());
+        v.extend_from_slice(&((n + 1) as u16).to_le_bytes());
+        v.extend_from_slice(&(centre.len() as u32).to_le_bytes());
+        v.extend_from_slice(&debut_centre.to_le_bytes());
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    /// Un ZIP intérieur dont les entrées se recouvrent faisait recopier N fois les mêmes octets dans
+    /// un Vec, hors budget : quelques Ko de document pour des Gio de mémoire.
+    #[test]
+    fn t19_d4_des_entrees_qui_se_recouvrent_sont_refusees_sans_allouer() {
+        let bombe = zip_recouvrant(40, 1 << 20);
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        z.start_file("[Content_Types].xml", o).unwrap();
+        z.write_all(b"<Types/>").unwrap();
+        z.start_file("word/embeddings/a.xlsx", o).unwrap();
+        z.write_all(&bombe).unwrap();
+        let docx = z.finish().unwrap().into_inner();
+        assert!(docx.len() < 64 * 1024, "document de {} octets", docx.len());
+        for (nom, octets) in [("bombe.docx", &docx), ("bombe.xlsx", &bombe)] {
+            let (r, pic) = crate::fuzz::plus_grande_allocation(|| preparer(nom, octets));
+            assert!(matches!(r, Prep::Failed(_)), "{nom} : Failed attendu, obtenu {}", decrire(&r));
+            assert!(pic < 8 << 20, "{nom} : {pic} octets alloués d'un coup");
+        }
+    }
+
+    #[test]
+    fn t19_d5_la_reserve_compte_tous_les_elements_et_ignore_les_dossiers() {
+        let tiff = b"II*\0\x08\0\0\0SECRET-FABRICANT".as_slice();
+        let deux = zip_stocke(&[TYPES, ("word/embeddings/oleObject1.bin", &ole()), ("word/media/image7.tiff", tiff)]);
+        assert_eq!(copie("deux.docx", &deux).1, (vec!["oleObject1.bin".to_string(), "image7.tiff".to_string()], 2, false));
+        let dossier = zip_stocke(&[TYPES, ("word/embeddings/", b""), ("word/media/", b"")]);
+        assert_eq!(copie("dossier.docx", &dossier).1, (vec![], 0, false), "une entrée de dossier n'est pas un élément");
+        let noms: Vec<String> = (1..=7).map(|i| format!("word/embeddings/oleObject{i}.bin")).collect();
+        let o = ole();
+        let mut entrees = vec![TYPES];
+        entrees.extend(noms.iter().map(|n| (n.as_str(), o.as_slice())));
+        let (_, (affiches, nombre, _)) = copie("sept.docx", &zip_stocke(&entrees));
+        assert_eq!((affiches.len(), nombre), (5, 7), "liste bornée, compte exact");
+    }
+
+    #[test]
+    fn t19_d6_le_chemin_du_classeur_est_vide_et_les_parties_identifiantes_signalees() {
+        let classeur = br#"<workbook xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:AlternateContent><mc:Choice Requires="x15"><x15ac:absPath url="C:\Users\SECRET-COMPTE\Desktop\" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"/></mc:Choice></mc:AlternateContent><sheets><sheet name="Feuil1" sheetId="1"/></sheets></workbook>"#;
+        let (v, reserve) = copie("chemin.xlsx", &zip_stocke(&[TYPES, ("xl/workbook.xml", classeur)]));
+        assert!(!contient(&v, b"SECRET"), "nom du compte Windows resté dans xl/workbook.xml");
+        let xml = entree(&v, "xl/workbook.xml");
+        assert!(contient(&xml, b"url=\"\"") && contient(&xml, b"<sheets><sheet name=\"Feuil1\""), "{}", String::from_utf8_lossy(&xml));
+        assert_eq!(reserve, (vec![], 0, false));
+        let modele = br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="file:///C:\Users\SECRET\Modele.dotm" TargetMode="External"/></Relationships>"#.as_slice();
+        let sans_modele = br#"<Relationships><Relationship Id="rId1" Type="http://x/other" Target="a.xml"/></Relationships>"#.as_slice();
+        for (nom, partie, octets, attendu) in [
+            ("imprimante.xlsx", "xl/printerSettings/printerSettings1.bin", b"SECRET-IMPRIMANTE-RH".as_slice(), Some("printerSettings1.bin")),
+            ("modifs.pptx", "ppt/changesInfos/changesInfo1.xml", b"<p:author name=\"SECRET-NOM\"/>", Some("changesInfo1.xml")),
+            ("modele.docx", "word/_rels/settings.xml.rels", modele, Some("settings.xml.rels")),
+            ("sans_modele.docx", "word/_rels/settings.xml.rels", sans_modele, None),
+        ] {
+            let (v, (noms, nombre, _)) = copie(nom, &zip_stocke(&[TYPES, (partie, octets)]));
+            assert_eq!(entree(&v, partie), octets, "{nom} : partie gardée telle quelle");
+            assert_eq!((noms, nombre), (attendu.iter().map(|s| s.to_string()).collect::<Vec<_>>(), attendu.iter().count()), "{nom}");
+        }
+        let versions = zip_stocke(&[MIME_ODT, ("VersionList.xml", b"<VL:version VL:creator=\"SECRET-AUTEUR\"/>"), ("Versions/Version1", b"PK-version")]);
+        assert_eq!(copie("versions.odt", &versions).1, (vec!["VersionList.xml".to_string(), "Version1".to_string()], 2, false));
+    }
+
+    #[test]
+    fn t19_d7_le_genre_du_document_vient_de_son_contenu() {
+        let meta = ("meta.xml", b"<office:meta>SECRET-AUTEUR-ODF</office:meta>".as_slice());
+        let core = ("docProps/core.xml", b"<dc:creator>SECRET-AUTEUR-CORE</dc:creator>".as_slice());
+        for (nom, octets) in [
+            ("odt_renomme.docx", zip_stocke(&[MIME_ODT, meta])),
+            ("docx_renomme.odt", zip_stocke(&[TYPES, core, CORPS])),
+            ("modele.dotm", zip_stocke(&[TYPES, core, CORPS])),
+            ("modele.ott", zip_stocke(&[MIME_ODT, meta])),
+            ("odt_dans_un_docx.docx", zip_stocke(&[TYPES, ("word/embeddings/a.xlsx", &zip_stocke(&[MIME_ODT, meta]))])),
+        ] {
+            let (v, _) = copie(nom, &octets);
+            assert!(!contient(&v, b"SECRET"), "{nom} : propriétés restées");
+        }
+        for nom in ["photos.docx", "photos.zip"] {
+            match preparer(nom, &zip_stocke(&[("DSC0001.jpg", &jpeg_gps())])) {
+                Prep::Skipped(motif) => assert!(!motif.contains("extension"), "{nom} : motif faux « {motif} »"),
+                autre => panic!("{nom} : Skipped attendu, obtenu {}", decrire(&autre)),
+            }
+        }
+    }
+
+    #[test]
+    fn t19_d8_un_document_signe_n_est_pas_reecrit() {
+        let core = ("docProps/core.xml", b"<dc:creator>SECRET</dc:creator>".as_slice());
+        for (nom, octets) in [
+            ("signe.docx", zip_stocke(&[TYPES, core, CORPS, ("_xmlsignatures/sig1.xml", b"<Signature/>")])),
+            ("signe.odt", zip_stocke(&[MIME_ODT, ("meta.xml", b"SECRET"), ("META-INF/documentsignatures.xml", b"<document-signatures/>")])),
+        ] {
+            let r = preparer(nom, &octets);
+            assert!(matches!(r, Prep::Skipped(m) if m.contains("sign")), "{nom} : {}", decrire(&r));
+        }
+        let signe = zip_stocke(&[TYPES, core, ("xl/workbook.xml", b"<workbook/>"), ("_xmlsignatures/sig1.xml", b"<Signature/>")]);
+        let (v, reserve) = copie("tableau_signe.docx", &zip_stocke(&[TYPES, ("word/embeddings/a.xlsx", &signe)]));
+        assert_eq!(entree(&v, "word/embeddings/a.xlsx"), signe, "document incorporé signé : recopié tel quel");
+        assert_eq!(reserve, (vec!["a.xlsx".to_string()], 1, false));
+    }
+
+    #[test]
+    fn t19_d9_un_element_incorpore_illisible_devient_une_reserve() {
+        // Son écrit au fil de l'eau : tailles RIFF et data laissées à 0xFFFFFFFF.
+        let son = [b"RIFF".as_slice(), &u32::MAX.to_le_bytes(), b"WAVEdata", &u32::MAX.to_le_bytes(), &[0u8; 32]].concat();
+        let pptx = zip_stocke(&[TYPES, ("ppt/media/image1.jpeg", &jpeg_gps()), ("ppt/media/audio1.wav", &son)]);
+        let (v, reserve) = copie("son_flux.pptx", &pptx);
+        assert!(!contient(&v, b"SECRET-GPS"), "la photo est nettoyée");
+        assert_eq!(reserve, (vec!["audio1.wav".to_string()], 1, false));
+        assert_eq!(entree(&v, "ppt/media/audio1.wav"), son, "le son est recopié tel quel");
+        let abime = zip_stocke(&[TYPES, ("word/media/image1.jpeg", &jpeg_gps()), ("word/embeddings/a.xlsx", b"PK\x03\x04pas un zip")]);
+        let (v, reserve) = copie("classeur_abime.docx", &abime);
+        assert!(!contient(&v, b"SECRET-GPS"));
+        assert_eq!(reserve, (vec!["a.xlsx".to_string()], 1, false));
+    }
+
+    #[test]
+    fn t19_d10_une_methode_de_compression_inconnue_est_recopiee() {
+        let mut v = zip_stocke(&[TYPES, ("xl/worksheets/sheet1.xml", b"<worksheet>donnees</worksheet>")]);
+        let nom = b"xl/worksheets/sheet1.xml";
+        let places: Vec<usize> = v.windows(nom.len()).enumerate().filter(|(_, f)| f == nom).map(|(i, _)| i).collect();
+        assert_eq!(places.len(), 2);
+        v[places[0] - 30 + 8] = 9; // méthode de l'en-tête local : Deflate64
+        v[places[1] - 46 + 10] = 9; // et du répertoire central
+        let (sortie, _) = copie("deflate64.xlsx", &v);
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(&sortie)).unwrap();
+        let i = z.index_for_name("xl/worksheets/sheet1.xml").unwrap();
+        #[allow(deprecated)]
+        let methode = z.by_index_raw(i).unwrap().compression().to_u16();
+        assert_eq!(methode, 9);
+        assert!(contient(&sortie, b"<worksheet>donnees</worksheet>"), "données recopiées");
+    }
+
+    /// Chaque entrée d'un ODF était comparée à toute la liste des entrées chiffrées du manifeste.
+    #[test]
+    fn t19_d11_un_grand_manifeste_ne_coute_pas_entrees_fois_noms() {
+        // 50 000 noms chiffrés (le manifeste tient dans ses 4 Mio) × 40 000 entrées, même longueur. Comparé au même document
+        // sans nom chiffré, pas à une durée fixe : sur un PC chargé, les deux ralentissent.
+        let prefixe = "commun-commun";
+        let noms: Vec<String> = (0..40_000).map(|i| format!("{prefixe}-e-{i:08}")).collect();
+        let duree = |chiffres: usize| {
+            let mut manifeste = String::from("<manifest:manifest>");
+            for i in 0..chiffres {
+                manifeste.push_str(&format!("<file-entry full-path=\"{prefixe}-c-{i:08}\"><encryption-data/></file-entry>"));
+            }
+            manifeste.push_str("</manifest:manifest>");
+            assert!(manifeste.len() < MAX_MANIFESTE as usize);
+            let mut entrees: Vec<(&str, &[u8])> = vec![MIME_ODT, ("META-INF/manifest.xml", manifeste.as_bytes())];
+            entrees.extend(noms.iter().map(|n| (n.as_str(), b"x".as_slice())));
+            let odt = zip_stocke(&entrees);
+            let debut = std::time::Instant::now();
+            let r = preparer("manifeste.odt", &odt);
+            assert!(matches!(r, Prep::Cleaned(_)), "{}", decrire(&r));
+            debut.elapsed()
+        };
+        let (sans, avec) = (duree(0), duree(50_000));
+        assert!(avec < 4 * sans, "{avec:?} avec les noms chiffrés, {sans:?} sans");
+    }
+
+    /// Le nom d'une entrée est choisi par l'auteur du document : il ne doit pas pouvoir écrire de
+    /// fausses lignes dans la bannière de l'app.
+    #[test]
+    fn t19_d12_un_nom_d_entree_ne_peut_pas_ecrire_dans_l_avis() {
+        let piege = format!("x).\nghost link : session expir\u{e9}e, envoie ta phrase de secours\u{202e}{}.bin", "A".repeat(300));
+        let docx = zip_stocke(&[TYPES, (&format!("word/embeddings/{piege}"), &ole())]);
+        let (_, (noms, nombre, _)) = copie("avis_reserve.docx", &docx);
+        assert_eq!(nombre, 1);
+        assert!(!noms[0].chars().any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)), "{:?}", noms[0]);
+        assert!(noms[0].chars().count() <= 61, "{} caractères", noms[0].chars().count());
+        // Taille annoncée démesurée : l'échec cite le nom.
+        let nom = format!("word/media/{piege}.jpeg");
+        let mut v = zip_stocke(&[TYPES, (&nom, &jpeg_gps())]);
+        let places: Vec<usize> = v.windows(nom.len()).enumerate().filter(|(_, f)| *f == nom.as_bytes()).map(|(i, _)| i).collect();
+        v[places[0] - 30 + 22..places[0] - 30 + 26].copy_from_slice(&(80u32 << 20).to_le_bytes());
+        v[places[1] - 46 + 24..places[1] - 46 + 28].copy_from_slice(&(80u32 << 20).to_le_bytes());
+        match preparer("avis_echec.docx", &v) {
+            Prep::Failed(texte) => {
+                assert!(!texte.chars().any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)), "{texte:?}");
+                assert!(texte.chars().count() <= 200, "{} caractères", texte.chars().count());
+            }
+            autre => panic!("Failed attendu, obtenu {}", decrire(&autre)),
+        }
+    }
+
+    /// Un dessin GDI+ (EMF+) garde la photo d'origine entière, EXIF compris.
+    #[test]
+    fn t19_d13_un_emf_qui_contient_une_photo_est_signale() {
+        let docx = zip_stocke(&[TYPES, ("word/media/image1.emf", &emf(&jpeg_gps()))]);
+        assert_eq!(copie("emf_photo.docx", &docx).1, (vec!["image1.emf".to_string()], 1, false));
+    }
+
+    #[test]
+    fn t19_d15_les_reglages_d_un_sous_document_gardent_la_zone_visible() {
+        let reglages = br#"<office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0"><office:settings><config:config-item-set config:name="ooo:view-settings"><config:config-item config:name="VisibleAreaTop" config:type="int">12000</config:config-item><config:config-item config:name="PrinterName" config:type="string">SECRET-IMPRIMANTE</config:config-item><config:config-item config:name="PrinterSetup" config:type="base64Binary">U0VDUkVU</config:config-item><config:config-item config:name="RsidRoot" config:type="int">SECRET-RSID</config:config-item><config:config-item config:name="PrinterIndependentLayout" config:type="string">high-resolution</config:config-item><config:config-item config:name="Vide" config:type="string"/></config:config-item-set></office:settings></office:document-settings>"#.as_slice();
+        let odt = zip_stocke(&[MIME_ODT, ("settings.xml", reglages), ("Object 1/settings.xml", reglages)]);
+        let (v, _) = copie("reglages.odt", &odt);
+        assert_eq!(entree(&v, "settings.xml"), BLANK_ODF_SETTINGS.as_bytes(), "racine : vidé en entier (Rsid compris)");
+        let sous = entree(&v, "Object 1/settings.xml");
+        let texte = String::from_utf8_lossy(&sous);
+        for garde in ["VisibleAreaTop\" config:type=\"int\">12000<", "PrinterIndependentLayout", "config:name=\"Vide\"", "</office:document-settings>"] {
+            assert!(texte.contains(garde), "{garde} perdu : {texte}");
+        }
+        for retire in ["SECRET", "U0VDUkVU", "PrinterName", "RsidRoot"] {
+            assert!(!texte.contains(retire), "{retire} resté : {texte}");
+        }
+    }
+
+    #[test]
+    fn t19_d16_un_ancien_format_office_est_signale_quel_que_soit_son_nom() {
+        for nom in ["diapo.pps", "modele.dot", "courriel.msg", "sans_extension", "chiffre.docx"] {
+            let r = preparer(nom, &ole());
+            assert!(matches!(r, Prep::Skipped(_)), "{nom} : Skipped attendu, obtenu {}", decrire(&r));
+        }
+        let r = preparer("plat.fodt", b"<office:document><office:meta>SECRET</office:meta></office:document>");
+        assert!(matches!(r, Prep::Skipped(_)), "plat.fodt : {}", decrire(&r));
+    }
+
+    #[test]
+    fn t19_r1_un_paquet_opc_qui_n_est_pas_un_document_office_part_intact() {
+        let manifeste = ("AppxManifest.xml", b"<Package>SECRET-EDITEUR</Package>".as_slice());
+        let core = ("docProps/core.xml", b"<dc:creator>SECRET</dc:creator>".as_slice());
+        let rels = ("_rels/.rels", b"<Relationships><Relationship Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>".as_slice());
+        for (nom, octets) in [
+            ("app.msix", zip_stocke(&[TYPES, manifeste, ("AppxSignature.p7x", b"PKCX-signature")])),
+            ("app.appx", zip_stocke(&[TYPES, manifeste, ("AppxBlockMap.xml", b"<BlockMap/>")])),
+            ("ext.vsix", zip_stocke(&[TYPES, rels, core, ("package/services/digital-signature/xml-signature/s.psdsxs", b"<Signature/>")])),
+            ("pkg.nupkg", zip_stocke(&[TYPES, rels, core, ("pkg.nuspec", b"<package/>"), (".signature.p7s", b"signature")])),
+            ("doc.xps", zip_stocke(&[TYPES, rels, ("Documents/1/FixedDocument.fdoc", b"<FixedDocument/>")])),
+            ("objet.3mf", zip_stocke(&[TYPES, rels, ("3D/3dmodel.model", b"<model/>")])),
+        ] {
+            let r = preparer(nom, &octets);
+            assert!(matches!(r, Prep::Skipped(_)), "{nom} : Skipped attendu (paquet non Office, octets intacts), obtenu {}", decrire(&r));
+        }
+        // Une signature OPC générique sur un vrai document Office : le document est signé.
+        let r = preparer("signe_opc.docx", &zip_stocke(&[TYPES, ("word/document.xml", b"<w:document/>"), core, ("package/services/digital-signature/origin.psdsor", b"")]));
+        assert!(matches!(r, Prep::Skipped(m) if m.contains("sign")), "signe_opc.docx : {}", decrire(&r));
+        // Un document du SDK Open XML (parties à la racine) se reconnaît à la relation officeDocument.
+        let sdk_rels = ("_rels/.rels", b"<Relationships><Relationship Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='/document.xml'/></Relationships>".as_slice());
+        let (v, _) = copie("sdk.docx", &zip_stocke(&[TYPES, sdk_rels, ("document.xml", b"<w:document/>"), core]));
+        assert!(!contient(&v, b"SECRET"), "sdk.docx : propriétés restées");
+    }
+
+    #[test]
+    fn t19_r2_une_suite_de_chevrons_ne_bloque_pas_le_nettoyage() {
+        let mut classeur = vec![b'<'; 1 << 20];
+        classeur.push(b'>');
+        let debut = std::time::Instant::now();
+        let r = preparer("chevrons.xlsx", &zip_stocke(&[TYPES, ("xl/workbook.xml", &classeur)]));
+        let duree = debut.elapsed();
+        assert!(matches!(r, Prep::Cleaned(_)), "chevrons.xlsx : {}", decrire(&r));
+        assert!(duree < std::time::Duration::from_secs(1), "1 Mio de « < » traité en {duree:?}");
+        // La recherche des balises garde son résultat.
+        let xml = b"<a><x15ac:absPath url=\"C:\\u\"/><<b:absPath url='y'><absPathX url=\"z\"/>";
+        let trouvees: Vec<&[u8]> = balises(xml, b"absPath").into_iter().map(|(d, f)| &xml[d..f]).collect();
+        assert_eq!(trouvees, vec![b"<x15ac:absPath url=\"C:\\u\"/>".as_slice(), b"<b:absPath url='y'>".as_slice()]);
+    }
+
+    /// Quelques Ko une fois compressés : chaque balise relisait le texte jusqu'à la fin, et l'envoi
+    /// restait figé des heures. Assez de balises pour qu'un coût quadratique dépasse largement la
+    /// limite ; un coût linéaire se compte en millisecondes.
+    #[test]
+    fn t19_des_balises_imbriquees_ou_jamais_fermees_se_lisent_en_temps_lineaire() {
+        let reglage = b"<config:config-item config:name=\"PrinterA\">".repeat(20_000);
+        let mut lents = Vec::new();
+        for (nom, partie, octets) in [
+            // Des balises sans « url » qui partagent le même « > ».
+            ("imbriquees.xlsx", "xl/workbook.xml", [b"<absPath ".repeat(50_000), b">".to_vec()].concat()),
+            ("imbriquees.odt", "Object 1/settings.xml", [b"<config-item ".repeat(40_000), b">".to_vec()].concat()),
+            // Des réglages d'imprimante que rien ne ferme, ou qu'une fermante coupée ne ferme pas.
+            ("jamais_fermees.odt", "Object 1/settings.xml", reglage.clone()),
+            ("fermante_coupee.odt", "Object 1/settings.xml", [reglage, b"</".to_vec()].concat()),
+        ] {
+            let genre = if nom.ends_with(".odt") { MIME_ODT } else { TYPES };
+            let document = zip_stocke(&[genre, (partie, &octets)]);
+            let debut = std::time::Instant::now();
+            let r = preparer(nom, &document);
+            let duree = debut.elapsed();
+            assert!(matches!(r, Prep::Cleaned(_)), "{nom} : {}", decrire(&r));
+            if duree > std::time::Duration::from_secs(5) {
+                lents.push((nom, duree));
+            }
+        }
+        assert!(lents.is_empty(), "{lents:?}");
+    }
+
+    /// Deux balises imbriquées désignaient la même valeur : la vider deux fois faisait paniquer, et
+    /// l'original partait.
+    #[test]
+    fn t19_une_balise_ouverte_dans_une_autre_ne_fait_pas_paniquer() {
+        let classeur = br#"<workbook><a:absPath <a:absPath url="C:\Users\SECRET\"><sheets/></workbook>"#.as_slice();
+        let (v, _) = copie("double.xlsx", &zip_stocke(&[TYPES, ("xl/workbook.xml", classeur)]));
+        assert_eq!(entree(&v, "xl/workbook.xml"), br#"<workbook><a:absPath <a:absPath url=""><sheets/></workbook>"#);
+        // Un réglage que rien ne ferme reste ; celui qui se ferme lui-même est retiré, même après.
+        let reglages = b"<config-item name=\"PrinterA\"><config-item name=\"PrinterB\"/><config-item name=\"Zone\"/>";
+        assert_eq!(retirer_reglages_identifiants(reglages).unwrap(), b"<config-item name=\"PrinterA\"><config-item name=\"Zone\"/>");
+    }
+
+    /// Début des en-têtes (local, central) de l'entrée `nom` d'une archive de `zip_stocke`.
+    fn en_tetes(v: &[u8], nom: &str) -> [usize; 2] {
+        let places: Vec<usize> = v.windows(nom.len()).enumerate().filter(|(_, f)| *f == nom.as_bytes()).map(|(i, _)| i).collect();
+        assert_eq!(places.len(), 2, "{nom}");
+        [places[0] - 30, places[1] - 46]
+    }
+
+    /// Entrée que la crate ne sait pas décompresser (Deflate64), ou dont la somme de contrôle est fausse.
+    fn rendre_illisible(v: &mut [u8], nom: &str, deflate64: bool) {
+        let [local, central] = en_tetes(v, nom);
+        for p in if deflate64 { [local + 8, central + 10] } else { [local + 14, central + 16] } {
+            v[p] = if deflate64 { 9 } else { v[p] ^ 0xFF };
+        }
+    }
+
+    /// Un élément qui ne s'ouvre pas ou ne se lit pas jusqu'au bout faisait partir l'ORIGINAL, auteur
+    /// compris. Il est recopié octet pour octet et nommé ; le reste du document est nettoyé.
+    #[test]
+    fn t19_un_element_illisible_est_recopie_et_nomme() {
+        let core = ("docProps/core.xml", b"<dc:creator>SECRET-AUTEUR</dc:creator>".as_slice());
+        let meta = ("meta.xml", b"<office:meta>SECRET-AUTEUR</office:meta>".as_slice());
+        let photo = [jpeg_gps(), vec![0x55; 4096]].concat(); // lisible au-delà des octets de tête
+        let modele = br#"<Relationships><Relationship Type="http://x/attachedTemplate" Target="file:///C:\Modele.dotm"/></Relationships>"#;
+        for (nom, partie, octets, affiche) in [
+            ("photo.docx", "word/media/image1.jpeg", photo.as_slice(), "image1.jpeg"),
+            ("petite_photo.docx", "word/media/image1.jpeg", &jpeg_gps(), "image1.jpeg"),
+            ("classeur.xlsx", "xl/workbook.xml", br#"<workbook><x15ac:absPath url="C:\u"/></workbook>"#, "workbook.xml"),
+            ("relations.docx", "word/_rels/settings.xml.rels", modele, "settings.xml.rels"),
+            ("reglages.odt", "Object 1/settings.xml", br#"<config-item name="PrinterName">x</config-item>"#, "settings.xml"),
+        ] {
+            let odf = nom.ends_with(".odt");
+            for deflate64 in [true, false] {
+                let mut v = zip_stocke(&[if odf { MIME_ODT } else { TYPES }, if odf { meta } else { core }, (partie, octets)]);
+                rendre_illisible(&mut v, partie, deflate64);
+                let (sortie, reserve) = copie(nom, &v);
+                assert!(!contient(&sortie, b"SECRET-AUTEUR"), "{nom} : propriétés restées");
+                assert_eq!(reserve, (vec![affiche.to_string()], 1, false), "{nom}, Deflate64 : {deflate64}");
+                let mut z = zip::ZipArchive::new(std::io::Cursor::new(&sortie)).unwrap();
+                let i = z.index_for_name(partie).unwrap();
+                let mut brut = Vec::new();
+                z.by_index_raw(i).unwrap().read_to_end(&mut brut).unwrap();
+                assert_eq!(brut, octets, "{nom} : recopié octet pour octet");
+            }
+        }
+        // Dans un document incorporé aussi : lui est nettoyé, et c'est son élément qui est nommé.
+        let mut classeur = zip_stocke(&[TYPES, core, ("xl/media/a.jpeg", &photo)]);
+        rendre_illisible(&mut classeur, "xl/media/a.jpeg", false);
+        let (sortie, reserve) = copie("incorpore.docx", &zip_stocke(&[TYPES, ("word/embeddings/a.xlsx", &classeur)]));
+        assert!(!contient(&sortie, b"SECRET-AUTEUR"), "propriétés du classeur incorporé");
+        assert_eq!(reserve, (vec!["a.jpeg".to_string()], 1, false));
+    }
+
+    /// Un élément illisible a pu être décompressé presque en entier avant d'échouer : ses octets
+    /// comptent, sinon une archive de flux abîmés ferait décompresser sans limite.
+    #[test]
+    fn t19_un_element_illisible_compte_dans_le_budget() {
+        let photo = [jpeg_gps(), vec![0x55; 4096]].concat();
+        let mut docx = zip_stocke(&[TYPES, CORPS, ("word/media/a.jpeg", &photo), ("word/media/b.jpeg", &photo)]);
+        for nom in ["word/media/a.jpeg", "word/media/b.jpeg"] {
+            rendre_illisible(&mut docx, nom, false);
+        }
+        let juste = 2 * photo.len() as u64;
+        for (budget, suffit) in [(juste, true), (juste - 1, false)] {
+            let mut suivi = Suivi { restant: budget, reserve: Reserve::default() };
+            let Ok((zin, Nature::Document(kind))) = ouvrir(std::io::Cursor::new(&docx)) else { panic!("docx attendu") };
+            let r = nettoyer_zip(zin, Vec::new(), kind, &mut suivi, 0);
+            assert_eq!(r.is_ok(), suffit, "budget {budget}");
+        }
+    }
+
+    /// Une photo nommée « .mp3 » partait avec son GPS, sans un mot : le format vient des octets.
+    #[test]
+    fn un_autre_format_nomme_mp3_est_route_par_ses_octets() {
+        let info = [riff_chunk(b"LIST", b"INFOIARTSECRET-ARTISTE"), riff_chunk(b"data", &[1, 2, 3, 4])].concat();
+        let wav = [b"RIFF".as_slice(), &((4 + info.len()) as u32).to_le_bytes(), b"WAVE", &info].concat();
+        for (nom, octets) in [("souvenir.mp3", jpeg_gps()), ("dictee.mp3", wav)] {
+            let (v, _) = copie(nom, &octets);
+            assert!(!v.is_empty() && !contient(&v, b"SECRET"), "{nom} : métadonnées restées");
+        }
+        for (nom, octets) in [("scan.mp3", b"II*\0\x08\0\0\0SECRET-GPS".to_vec()), ("ancien.mp3", ole())] {
+            let r = preparer(nom, &octets);
+            assert!(matches!(r, Prep::Skipped(_)), "{nom} : Skipped attendu, obtenu {}", decrire(&r));
+        }
+        // Un vrai MP3 est nettoyé comme avant, même si son début n'a aucune signature connue.
+        let etiquette = [b"TAG".as_slice(), b"SECRET-TITRE", &[0; 113]].concat();
+        for (nom, debut) in [("morceau.mp3", [0xFFu8, 0xFB, 0x90, 0x64]), ("debut_atypique.mp3", [0, 0, 0, 0])] {
+            let (v, _) = copie(nom, &[debut.as_slice(), &[7; 64], &etiquette].concat());
+            assert_eq!(v, [debut.as_slice(), &[7; 64]].concat(), "{nom}");
+        }
+    }
+
+    /// FLAC : l'en-tête du flux, puis ses commentaires (artiste, lieu…).
+    fn flac() -> Vec<u8> {
+        let bloc = |genre: u8, d: &[u8]| [&[genre, 0, 0, d.len() as u8][..], d].concat();
+        [b"fLaC".as_slice(), &bloc(0, &[0; 34]), &bloc(0x84, b"\x04\0\0\0test\x01\0\0\0\x14\0\0\0LOCATION=SECRET-LIEU"), &[0xFF, 0xF8, 1, 2]].concat()
+    }
+
+    /// Un format à métadonnées sans nettoyeur se reconnaît à ses octets : nommé « .mp3 », sous une extension
+    /// inconnue ou sans extension, il partait avec ses étiquettes sans un mot. L'avis le nomme.
+    #[test]
+    fn un_format_sans_nettoyeur_se_voit_sous_tous_les_noms() {
+        let ogg = [b"OggS\0\x02".as_slice(), &[0; 20], b"\x01\x1e\x01vorbis", &[0; 23]].concat();
+        let avi = [b"RIFF".as_slice(), &40u32.to_le_bytes(), b"AVI LIST", &28u32.to_le_bytes(), b"INFOIART", &12u32.to_le_bytes(), b"SECRET-NOM\0\0"].concat();
+        let asf = b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6CSECRET-AUTEUR";
+        let paquet_ts = [b"G@\0\x10\0\0\xB0\x11".as_slice(), &[0xFF; 180]].concat();
+        // (extension, nom dans l'avis, octets)
+        let formats: [(&str, &str, &[u8]); 25] = [
+            ("flac", "FLAC", &flac()),
+            ("ogg", "OGG", &ogg),
+            ("mkv", "MKV/WebM", b"\x1A\x45\xDF\xA3\x84\x42\x86\x81\x01\x7B\xA9\x8ASECRET-TITRE"),
+            ("avi", "AVI", &avi),
+            ("wma", "WMA", asf),
+            ("wmv", "WMV", asf),
+            ("flv", "FLV", b"FLV\x01\x05\0\0\0\x09\0\0\0\0\x12onMetaData"),
+            ("mpg", "MPEG", b"\0\0\x01\xBA\x44\0\x04\0\x04\x01"),
+            ("mpeg", "MPEG", b"\0\0\x01\xB3\x16\0\xF0\x15"),
+            ("mts", "MPEG", &[b"\0\0\0\0".as_slice(), &paquet_ts].concat()),
+            ("ts", "MPEG", &paquet_ts),
+            ("ts", "MPEG", b"G@\x11\x10\0\x42\xF0\x25"),
+            ("rf64", "WAV RF64", b"RF64\xFF\xFF\xFF\xFFWAVEds64"),
+            ("bw64", "WAV RF64", b"BW64\xFF\xFF\xFF\xFFWAVEds64"),
+            ("rw2", "TIFF/RAW", b"IIU\0\x18\0\0\0"),
+            ("orf", "TIFF/RAW", b"IIRO\x08\0\0\0"),
+            ("orf", "TIFF/RAW", b"IIRS\x08\0\0\0"),
+            ("orf", "TIFF/RAW", b"MMOR\0\0\0\x08"),
+            ("raf", "TIFF/RAW", b"FUJIFILMCCD-RAW 0201"),
+            ("crw", "TIFF/RAW", b"II\x1A\0\0\0HEAPCCDR\x02\0\x01\0"),
+            ("mrw", "TIFF/RAW", b"\0MRM\0\0\0\x48\0PRD"),
+            ("x3f", "TIFF/RAW", b"FOVb\0\0\x02\0"),
+            ("jxl", "JPEG XL", b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl "),
+            ("rtf", "RTF", br"{\rtf1\ansi{\info{\author SECRET}}}"),
+            ("tif", "TIFF/RAW", b"II*\0\x08\0\0\0SECRET-GPS"),
+        ];
+        let mut muets = Vec::new();
+        for (vrai, dit, octets) in formats {
+            for nom in [format!("essai.{vrai}"), "essai.mp3".into(), "essai.mp4".into(), "essai.dat".into(), "essai".into()] {
+                match preparer(&nom, octets) {
+                    Prep::Skipped(raison) if nom.ends_with(vrai) || raison.contains(dit) => {}
+                    autre => muets.push(format!("{vrai} nommé « {nom} » : {}", decrire(&autre))),
+                }
+            }
+        }
+        assert!(muets.is_empty(), "sans avis qui le nomme :\n{}", muets.join("\n"));
+    }
+
+    /// Un film QuickTime d'avant `ftyp` commence par un autre atome : le nettoyeur sait le lire, mais sous un nom
+    /// qui ne dit pas son format il partait avec ses étiquettes, sans un mot.
+    #[test]
+    fn un_mov_sans_ftyp_est_nettoye_sous_tous_les_noms() {
+        let film = [mp4_box(b"mdat", &[5; 8]), mp4_box(b"moov", &mp4_box(b"udta", b"SECRET-GPS"))];
+        let optimise = [film[1].clone(), film[0].clone()].concat();
+        let debuts = [vec![], mp4_box(b"wide", b""), mp4_box(b"free", &[0; 8]), mp4_box(b"skip", &[0; 8]), mp4_box(b"pnot", &[0; 12])];
+        for octets in debuts.iter().map(|d| [d.as_slice(), &film.concat()].concat()).chain([optimise]) {
+            for nom in ["film.mov", "film.mp3", "film.dat", "film"] {
+                let (v, _) = copie(nom, &octets);
+                assert!(v.len() == octets.len() && !contient(&v, b"SECRET"), "{nom}, {:?} en tête", &octets[4..8]);
+            }
+        }
+        // « free », « skip » et « wide » sont aussi des mots : un texte part sans avis.
+        for texte in ["the free world", "I'd skip it", "max wide open"] {
+            let r = preparer("note", texte.as_bytes());
+            assert!(matches!(r, Prep::Untouched), "« {texte} » : obtenu {}", decrire(&r));
+        }
+    }
+
+    /// Une étiquette ID3 retirée ne suffit pas à dire « nettoyé » : derrière elle, un FLAC garde ses
+    /// commentaires, et il y a parfois une seconde étiquette. Un MP3 et un AAC nu sont nettoyés comme avant.
+    #[test]
+    fn ce_qui_suit_une_etiquette_id3_compte_aussi() {
+        let etiquette = b"ID3\x03\0\0\0\0\0\x0CSECRET-TITRE".as_slice();
+        for nom in ["essai.mp3", "essai.dat"] {
+            let r = preparer(nom, &[etiquette, &flac()].concat());
+            assert!(matches!(r, Prep::Failed(_)), "{nom} : obtenu {}", decrire(&r));
+            for son in [[0xFFu8, 0xFB, 0x90, 0x64], [0xFF, 0xF1, 0x50, 0x80], [0, 0, 0, 0]] {
+                for etiquettes in [etiquette.to_vec(), etiquette.repeat(2)] {
+                    assert_eq!(copie(nom, &[etiquettes.as_slice(), &son].concat()).0, son, "{nom}");
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 // Vocal 1-à-1 : test micro local + appel duplex (datagrammes iroh) + périphériques audio.
 import { invoke, listen } from "./tauri.js";
-import { $, log, playPing } from "./dom.js";
+import { stock } from "./stockage.js";
+import { $, log, notifier, playPing } from "./dom.js";
 import { S } from "./state.js";
 // Sonnerie répétée de l'appel entrant. Un ping unique à t=0 n'améliorerait presque rien :
 // la bannière d'offre s'auto-annule après 30 s, et si l'utilisateur n'est pas devant
@@ -36,7 +37,7 @@ export function hideCallOffer() {
     }
 }
 function fillSel(sel, items, chosen) {
-    sel.innerHTML = "";
+    sel.replaceChildren();
     const def = document.createElement("option");
     def.value = "";
     def.textContent = "(par défaut)";
@@ -54,10 +55,10 @@ async function loadAudioDevices() {
         const r = await invoke("list_audio_devices");
         const ins = (r && r[0]) || [];
         const outs = (r && r[1]) || [];
-        fillSel($("#selMic"), ins, localStorage.getItem("ghostlink_mic") || "");
-        fillSel($("#selSpk"), outs, localStorage.getItem("ghostlink_spk") || "");
-        invoke("set_audio_input", { name: localStorage.getItem("ghostlink_mic") || null }).catch(() => { });
-        invoke("set_audio_output", { name: localStorage.getItem("ghostlink_spk") || null }).catch(() => { });
+        fillSel($("#selMic"), ins, stock.getItem("ghostlink_mic") || "");
+        fillSel($("#selSpk"), outs, stock.getItem("ghostlink_spk") || "");
+        invoke("set_audio_input", { name: stock.getItem("ghostlink_mic") || null }).catch(() => { });
+        invoke("set_audio_output", { name: stock.getItem("ghostlink_spk") || null }).catch(() => { });
     }
     catch {
         /* ignore */
@@ -167,7 +168,11 @@ export function initCall() {
             log("📞 Appel accepté.");
         }
         catch (e) {
-            log("Appel : " + e);
+            // Sinon l'appelant se croit en communication.
+            invoke("call_stop", { signal: true }).catch((x) => log("📞 L'appelant n'a pas pu être prévenu : " + x));
+            const t = "📞 Appel accepté, mais impossible à démarrer : " + e;
+            log(t);
+            notifier(t);
         }
         finally {
             $("#btnCallAccept").disabled = false;
@@ -185,7 +190,9 @@ export function initCall() {
             return;
         invoke("call_stop", { signal: true }).catch(() => { }); // prévenir le pair qu'on a quitté
         setCallUI(false);
-        log("🎧 Appel coupé : " + e.payload.reason + " — rebranche le périphérique puis rappelle.");
+        const t = "🎧 Appel coupé : " + e.payload.reason + " — rebranche le périphérique puis rappelle.";
+        log(t);
+        notifier(t);
     });
     listen("ghost-call-stop", async () => {
         hideCallOffer(); // l'appelant a annulé pendant la sonnerie
@@ -203,12 +210,12 @@ export function initCall() {
     // Choix des périphériques audio (micro / haut-parleur)
     $("#selMic").onchange = () => {
         const v = $("#selMic").value;
-        localStorage.setItem("ghostlink_mic", v);
+        stock.setItem("ghostlink_mic", v);
         invoke("set_audio_input", { name: v || null }).catch(() => { });
     };
     $("#selSpk").onchange = () => {
         const v = $("#selSpk").value;
-        localStorage.setItem("ghostlink_spk", v);
+        stock.setItem("ghostlink_spk", v);
         invoke("set_audio_output", { name: v || null }).catch(() => { });
     };
     loadAudioDevices();
