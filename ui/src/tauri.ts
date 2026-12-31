@@ -6,6 +6,7 @@
 import type { Constat } from "./machine-logique.js";
 import type { EvenementMeta } from "./avis-meta.js";
 import type { RaisonArret } from "./consentement-logique.js";
+import type { Pertes } from "./diffusion-logique.js";
 import type { QuoiMasque, StatutMasque } from "./masque-logique.js";
 
 /** Canal binaire Tauri (Rust → WebView), créé côté JS et passé en argument d'invoke.
@@ -126,9 +127,10 @@ export interface Commands {
   send_gmembers: { args: { members: string[]; gid: string; name: string; roster: string }; ret: void };
   send_kick: { args: { members: string[]; gid: string; target: string; voter: string }; ret: void };
   // Texte et image au groupe : rendent les codes des membres reliés qui ne l'ont pas reçu.
-  send_gchat: { args: { members: string[]; gid: string; name: string; text: string }; ret: string[] };
+  // Rendent la main quand chaque membre relié l'a, ou que sa liaison est tombée : trois minutes au plus.
+  send_gchat: { args: { members: string[]; gid: string; name: string; text: string }; ret: Pertes };
   send_img: { args: { author: string; name: string; mime: string; data: number[] }; ret: void };
-  send_gimg: { args: { members: string[]; gid: string; author: string; name: string; mime: string; data: number[] }; ret: string[] };
+  send_gimg: { args: { members: string[]; gid: string; author: string; name: string; mime: string; data: number[] }; ret: Pertes };
   // Octets BRUTS (ArrayBuffer) et non un tableau JSON de nombres. `max` = plafond demandé :
   // au-delà, l'erreur commence par « TROP_GRANDE: » (seul cas où le repli fichier est proposé).
   // Type volontairement LARGE : toujours passer par versOctets (dom.ts).
@@ -248,8 +250,7 @@ export interface Events {
   // Micro/haut-parleur perdu en plein appel (débranché) : `scope` dit QUEL appel est mort.
   "ghost-audio-error": { scope: "call" | "group"; reason: string };
 
-  // Empreinte SHA-256 en cours chez l'ENVOYEUR : le pair n'est pas encore prévenu (l'empreinte
-  // est dans l'entête de l'offre). `done`/`size` en octets.
+  // Tous les octets sont partis, l'ENVOYEUR calcule encore l'empreinte SHA-256 que le pair attend. `done`/`size` en octets.
   "ghost-send-hashing": { name: string; done: number; size: number };
   // L'offre vient d'être envoyée : le pair la voit maintenant et doit répondre.
   "ghost-send-await": { name?: string; size?: number } | null;

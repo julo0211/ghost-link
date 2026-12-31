@@ -191,7 +191,6 @@ fn offre(nom: &[u8], taille: u64) -> Vec<u8> {
     v.extend((nom.len() as u16).to_be_bytes());
     v.extend(nom);
     v.extend(taille.to_be_bytes());
-    v.extend([0xAB; 32]);
     v.push(4);
     v
 }
@@ -213,12 +212,34 @@ fn c9_fuzz_entete_d_offre_et_noms_de_fichier() {
     // Les graines elles-mêmes, sans mutation : chaque nom piégé doit déjà sortir propre.
     for g in &graines {
         let e = executer(lire_entete_offre(&mut &g[..])).expect("graine valide");
-        assert_eq!((e.id, e.taille, e.hash), (42, 1 << 20, [0xAB; 32]));
-        nom_sur(&e.nom).unwrap_or_else(|m| panic!("{:?} → {:?} : {m}", String::from_utf8_lossy(&g[10..g.len() - 41]), e.nom));
+        assert_eq!((e.id, e.taille), (42, 1 << 20));
+        nom_sur(&e.nom).unwrap_or_else(|m| panic!("{:?} → {:?} : {m}", String::from_utf8_lossy(&g[10..g.len() - 9]), e.nom));
     }
     campagne("entete-offre", 0x6e_65_74_02, &graines, N, &bornes(), 1 << 20, |o| match executer(lire_entete_offre(&mut &o[..])) {
         Ok(e) => nom_sur(&e.nom).map_err(|m| format!("nom {:?} : {m}", e.nom)),
         Err(_) => Ok(()),
+    });
+}
+
+/// L'empreinte qui suit un fichier : acceptée seulement entière et annoncée, quel que soit le nombre de signes de vie d'avant.
+#[test]
+fn c9_fuzz_empreinte_d_un_fichier() {
+    let annonce = |signes: usize| [vec![0; signes], vec![1], vec![0xAB; 32]].concat();
+    for signes in [0, 1, 300] {
+        let vus = AtomicU64::new(0);
+        assert_eq!(executer(lire_empreinte(&mut &annonce(signes)[..], &vus)).unwrap(), [0xAB; 32]);
+        assert_eq!(vus.into_inner(), signes as u64);
+    }
+    // Des signes de vie sans fin ne retiennent personne.
+    assert!(executer(lire_empreinte(&mut &annonce(SIGNES_AU_PLUS as usize)[..], &AtomicU64::new(0))).is_ok());
+    assert!(executer(lire_empreinte(&mut &annonce(SIGNES_AU_PLUS as usize + 1)[..], &AtomicU64::new(0))).is_err());
+    campagne("empreinte", 0x6e_65_74_0f, &[annonce(0), annonce(3)], N, &bornes(), 256, |o| {
+        let debut = o.iter().position(|x| *x != 0).unwrap_or(o.len());
+        let voulue = (o.get(debut) == Some(&1)).then(|| o.get(debut + 1..debut + 33)).flatten();
+        match executer(lire_empreinte(&mut &o[..], &AtomicU64::new(0))).ok() {
+            lue if lue.as_ref().map(|h| &h[..]) == voulue => Ok(()),
+            lue => Err(format!("{lue:?} au lieu de {voulue:?}")),
+        }
     });
 }
 

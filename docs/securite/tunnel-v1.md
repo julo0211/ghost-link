@@ -250,7 +250,15 @@ ni ce que le système aurait déjà paginé. Mesure (pas une porte) : test ignor
     l'attendent, les nôtres vers lui comprises), 16 en cours au plus, 5 s d'attente d'une
     place (sinon `busy`). Une poignée de main échange plusieurs dizaines de Kio (FrodoKEM seul :
     21 520 o de clé publique + 21 696 o de chiffré) et vérifie des signatures post-quantiques : la
-    file borne ce qu'un pair hostile peut faire calculer.
+    file borne ce qu'un pair hostile peut faire calculer. Les pairs qu'on ne connaît pas (ni épinglés,
+    ni appairés) ont leurs propres places, 16 en attente et 4 en cours : muets ou lents, ils ne prennent
+    jamais celle d'un ami. Le tour par pair se prend avant la place : qui l'attend n'en occupe aucune ;
+  - l'appairage n'ouvre sa porte que le temps d'un code affiché, et au seul pair pour qui il l'est
+    (`Securite::accueillir_appairage`) : tout autre est refusé avant de prendre une place
+    (`appairage-non-attendu`), et l'écran n'en dit rien ;
+  - une session est relue une fois inscrite (`net::run_conn`) : si le coffre s'est ouvert pendant sa
+    poignée de main anonyme avec un ami épinglé, ou si l'option ci-dessous s'est allumée, elle se ferme
+    aussitôt et le dit. La coupure qui suit ces deux gestes ne la trouvait pas encore.
 - Un pair appairé qui se présente sans secret est refusé (`retrogradation`) ; sans secret commun :
   `appairage-desynchronise`, il faut se ré-appairer en personne.
 - Option « n'accepter que les amis appairés », gardée dans le coffre. Elle vaut des deux côtés :
@@ -264,8 +272,9 @@ ni ce que le système aurait déjà paginé. Mesure (pas une porte) : test ignor
   - elle est relue, sous le verrou du coffre, au moment d'entrer au maillage (`net::admettre_membre`) et,
     pour une session, une fois la demande acceptée (`net::refuser_non_appaire`) : une poignée de main ou
     une bannière commencée avant qu'on l'allume n'y échappe pas.
-  Appeler soi-même un ami non appairé (`net::connect`) reste possible : c'est un geste volontaire. La
-  présence (en ligne, hors ligne) n'en dépend pas.
+  Appeler soi-même un ami non appairé (`net::connect`) reste possible : c'est un geste volontaire, et la
+  session reste ouverte, sauf si on allume l'option après avoir appelé (`Securite::appaires_allumages`).
+  La présence (en ligne, hors ligne) n'en dépend pas.
 
 ## Interface (`ui/src/securite.ts`, `ui/src/coffre-logique.ts`)
 
@@ -422,7 +431,9 @@ Aucun message ne se perd en silence. Après la coupure, les envois en attente é
 
 **API** (`Lien`) : `envoyer_trame(trame, conversation)` rend la main quand la dernière cellule de la
 trame est remise à QUIC ; `conversation` = vrai pour un message de l'utilisateur, qui lance ou
-prolonge la couverture. `noter_conversation()` lance ou prolonge la couverture sans rien envoyer
+prolonge la couverture. `envoyer_trame_lue` attend en plus que le pair ait lu cette cellule et toutes
+celles d'avant (`Cadence::lues`), et rend « faux » si la liaison tombe d'ici là : la réponse « cellule
+lue » de la fenêtre sert d'accusé, rien de plus ne part sur le fil. `noter_conversation()` lance ou prolonge la couverture sans rien envoyer
 (message reçu, image, fichier). `recevoir_cellule(retour, recv)` lit une cellule dont l'octet de type
 est déjà lu. `motif_de_coupure()` et `coupure_expliquee()` : voir plus haut.
 
@@ -440,10 +451,13 @@ comme un type inconnu, et `GKIND_SIGNAL` reçu dans une cellule aussi : un seul 
 envoi de groupe (`diffuser`) part sur le lien de chaque membre relié en même temps ; c'est une
 erreur seulement si AUCUN d'eux n'a reçu la trame. Personne de relié : rien à faire pour une trame de
 service ; pour un message de l'utilisateur (texte ou image), c'est une erreur, sinon il s'afficherait
-comme envoyé. `send_gchat` et `send_gimg` rendent les membres reliés que l'envoi a manqués, et la bulle
-dit « non reçu par … ». Manqué veut dire que le lien de ce membre a refusé l'envoi : rien sur le fil
-n'accuse un message de groupe, donc une connexion perdue dont QUIC ne sait encore rien (3 minutes au
-plus) ne se voit pas. Un fichier, lui, est accepté par chaque membre : `ghost-gsend-result` donne l'issue
+comme envoyé. `send_gchat` et `send_gimg` rendent la main quand chaque membre relié a répondu, et la
+bulle, affichée sans attendre, dit alors « non reçu par … » (le lien de ce membre a refusé l'envoi : rien
+n'est parti) ou « peut-être pas reçu par … » (c'est parti, et sa liaison est tombée avant sa réponse :
+trois minutes au plus sur une connexion perdue dont QUIC ne sait encore rien). Un texte est reçu quand
+l'application du membre l'a lu, une image quand son PC en a tous les octets ; refusée en route par une limite
+de son application (trop d'images à la fois, trop lente : le flux s'arrête avec le code 1), elle est dite « non reçu ».
+Un membre malveillant peut prétendre avoir lu. À deux, rien de tel par message : la session perdue s'affiche. Un fichier, lui, est accepté par chaque membre : `ghost-gsend-result` donne l'issue
 de chacun, et une seule notice nomme ceux qui ne l'ont pas.
 
 « Relié » n'est pas « en ligne » : un membre dont la pastille de présence est verte peut ne pas l'être

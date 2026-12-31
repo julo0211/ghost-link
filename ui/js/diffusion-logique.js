@@ -1,5 +1,5 @@
 // Ce que la bulle d'un message de groupe dit de sa remise. `send_gchat` et `send_gimg` rendent les membres
-// reliés qui ne l'ont pas reçu, ou une erreur s'il n'est parti chez personne. Logique pure, testée sous Node.
+// reliés qui ne l'ont pas reçu, ou peut-être pas, et une erreur s'il n'est parti chez personne. Logique pure, testée sous Node.
 //
 // « Relié », pas « en ligne » : un membre en ligne peut ne pas l'être (autre version, amitié à sens unique, pas
 // encore appairé alors que je n'accepte que mes amis appairés).
@@ -11,8 +11,14 @@ export function effectifGroupe(g, relies) {
     return g.members.length + 1 + " membres · " + (n === 0 ? "aucun relié" : n > 1 ? n + " reliés" : "1 relié") + " à toi";
 }
 /** Note d'un message parti ; `null` si tous les membres reliés l'ont reçu. */
-export function noteManques(noms) {
-    return noms.length ? "⚠️ non reçu par " + noms.join(", ") : null;
+export function notePertes(p, nom) {
+    const noms = (codes) => codes.map((c) => nom(c)).join(", ");
+    const dits = [];
+    if (p.manques.length)
+        dits.push("non reçu par " + noms(p.manques));
+    if (p.incertains.length)
+        dits.push("peut-être pas reçu par " + noms(p.incertains) + " (liaison coupée avant la réponse)");
+    return dits.length ? "⚠️ " + dits.join(" ; ") : null;
 }
 /** Note d'un message parti chez personne. */
 export function noteNonEnvoye(erreur) {

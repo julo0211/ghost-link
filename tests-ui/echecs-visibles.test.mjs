@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as consentement from "../ui/js/consentement-logique.js";
+import { noteNonEnvoye } from "../ui/js/diffusion-logique.js";
 import { ajouterNotice } from "../ui/js/notices.js";
 import { texteEchecNatif } from "../ui/js/politique-video.js";
 import { ecouteur, executer } from "./js-compile.mjs";
@@ -43,11 +44,12 @@ function page() {
 /** Laisse finir ce qu'un clic a lancé sans qu'on puisse l'attendre. */
 const laisserFinir = () => new Promise((r) => setTimeout(r, 0));
 
-for (const [fonction, commande] of [
-  ["deposer1a1", "send_img"],
-  ["deposerGroupe", "send_gimg"],
+for (const [fonction, commande, bulles] of [
+  ["deposer1a1", "send_img", []],
+  ["deposerGroupe", "send_gimg", ["⚠️ non envoyé"]],
 ]) {
   test("image glissée, " + commande + " échoue : la bannière le dit, et aucune bulle ne la montre envoyée", async () => {
+    const vues = [];
     const m = monde({
       S: { currentPeer: "A", openGroupId: "g" },
       loadGroups: () => [{ id: "g", members: ["A"] }],
@@ -58,10 +60,16 @@ for (const [fonction, commande] of [
       invoke: async (c) => {
         throw c + " : session coupée";
       },
-      addImgBubble: () => assert.fail("bulle affichée alors que rien n'est parti"),
+      $: page(),
+      URL: { createObjectURL: () => "blob:x" },
+      Blob: class {},
+      addImgBubble: () => (vues.push({ note: "montrée envoyée" }), vues.at(-1)),
+      annoterBulle: (bulle, note) => void (bulle.note = note),
+      noteNonEnvoye,
     });
-    await executer("transfer.js", [fonction], m)[fonction]("photo.png", "image/png");
+    await executer("transfer.js", [fonction, "envoyerImageGroupe"], m)[fonction]("photo.png", "image/png");
     assert.deepEqual(m.avis, ["🖼️ Image non envoyée : " + commande + " : session coupée"]);
+    assert.deepEqual(vues.map((b) => b.note), bulles);
   });
 }
 

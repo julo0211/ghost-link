@@ -12,7 +12,7 @@ import { paintConvoUnread } from "./session.js";
 import { annoterBulle, deposerMasque, rafraichirMasques } from "./masque.js";
 import { TEXTES, dire, doitMarquerNonMasque, compteCommeMasque, texteErreurMasque, texteManquants, ecartHorodatage, } from "./masque-logique.js";
 import { coffreVerrouille } from "./securite.js";
-import { noteManques } from "./diffusion-logique.js";
+import { noteNonEnvoye, notePertes } from "./diffusion-logique.js";
 /** Une seule barre sert à toutes les réceptions : celle qui finit ne retire pas la barre, ni « Annuler », d'une autre. */
 export function retirerBarreReception(nom) {
     if ($("#recvName").textContent === nom)
@@ -128,25 +128,33 @@ async function deposer1a1(p, mime) {
     // d'atterrir chez le destinataire.
     setFile(p);
 }
-/** Une image est partie au groupe : sa bulle, qui nomme les membres reliés qui ne l'ont pas reçue
- *  (`manques`, codes). */
-export function montrerImageGroupe(g, octets, mime, manques) {
-    const note = noteManques(manques.map((c) => memberName(c)));
-    // L'utilisateur a pu ouvrir un AUTRE groupe pendant l'envoi : ne pas écrire ma bulle dans son journal.
-    if (S.openGroupId !== g.id) {
-        if (note) {
-            const t = "🖼️ Image du groupe « " + g.name + " » : " + note;
-            log(t);
-            notifier(t);
-        }
-        return;
-    }
+/** Envoie une image, déjà ré-encodée, au groupe. Sa bulle s'affiche sans attendre, comme celle d'un texte, et dit ensuite ce
+ *  qu'elle est devenue. */
+export async function envoyerImageGroupe(g, nom, octets, mime) {
+    // Un AUTRE groupe a pu s'ouvrir pendant le ré-encodage : ne pas écrire ma bulle dans son journal.
     // Le blob reste VIVANT tant que la bulle est à l'écran (la visionneuse plein écran recharge cette même
     // URL au clic) ; addImgBubble l'enregistre et il est révoqué au vidage du log (clearImgBlobs dans
     // renderGroupMsgs).
-    const bulle = addImgBubble($("#groupChatLog"), URL.createObjectURL(new Blob([octets], { type: mime })), "me");
-    if (note)
-        annoterBulle(bulle, note);
+    const bulle = S.openGroupId === g.id ? addImgBubble($("#groupChatLog"), URL.createObjectURL(new Blob([octets], { type: mime })), "me") : null;
+    try {
+        const pertes = await invoke("send_gimg", { members: g.members, gid: g.id, author: myName(), name: nom, mime, data: Array.from(octets) });
+        const note = notePertes(pertes, memberName);
+        if (!note)
+            return;
+        if (bulle)
+            annoterBulle(bulle, note);
+        if (bulle?.checkVisibility())
+            return;
+        const t = "🖼️ Image du groupe « " + g.name + " » : " + note; // sa bulle n'est pas, ou plus, à l'écran
+        log(t);
+        notifier(t);
+    }
+    catch (e) {
+        if (bulle)
+            annoterBulle(bulle, noteNonEnvoye(String(e)));
+        log("Image de groupe : " + e);
+        notifier("🖼️ Image non envoyée : " + e);
+    }
 }
 /** Dépôt dans un groupe. Même règle, mais `send_gimg` / `send_gfile` — et pas d'import de
  *  groups.ts : tout ce qu'il faut (le groupe ouvert, ses membres) vit déjà dans state.ts. */
@@ -161,22 +169,7 @@ async function deposerGroupe(p, mime) {
     if (mime) {
         const r = await lireImageDeposee(p);
         if (r.ok) {
-            const m = mimeDepuisOctets(r.bytes) || mime; // ré-encodé : voir deposer1a1
-            try {
-                const manques = await invoke("send_gimg", {
-                    members: g.members,
-                    gid: g.id,
-                    author: myName(),
-                    name: baseName(p),
-                    mime: m,
-                    data: Array.from(r.bytes),
-                });
-                montrerImageGroupe(g, r.bytes, m, manques);
-            }
-            catch (e) {
-                log("Image de groupe : " + e);
-                notifier("🖼️ Image non envoyée : " + e);
-            }
+            await envoyerImageGroupe(g, baseName(p), r.bytes, mimeDepuisOctets(r.bytes) || mime); // ré-encodé : voir deposer1a1
             return;
         }
         if (!r.tropGrande) {
@@ -466,17 +459,16 @@ export function initTransfer() {
         invoke("cancel_send").catch((e) => log("Annulation : " + e));
         log("Annulation de l'envoi…");
     };
-    // Phase 1 (envoyeur) : calcul de l'empreinte. Le destinataire ne voit RIEN pendant ce temps :
-    // l'UI affichait « en attente d'acceptation » alors qu'aucune offre n'était partie, d'où
-    // « l'autre ne reçoit jamais la proposition » sur un fichier de 200 Go.
+    // Phase 1 (envoyeur) : l'offre est partie ; la barre reste à 0 % tant que le pair n'a pas accepté (BUG-9).
+    listen("ghost-send-await", () => {
+        $("#sendPct").textContent = "⏳ en attente de l'acceptation du destinataire…";
+    });
+    // Phase 2 : l'empreinte se calcule pendant l'envoi. Rust ne l'annonce que si elle finit APRÈS les octets (disque lent, réseau
+    // rapide) : sinon la barre resterait pleine sans rien dire.
     listen("ghost-send-hashing", (e) => {
         const { done, size } = e.payload;
         const p = size ? Math.min(99, Math.floor((done / size) * 100)) : 0;
-        $("#sendPct").textContent = "🔎 empreinte " + p + " % — le destinataire sera prévenu ensuite";
-    });
-    // Phase 2 : l'offre est partie ; la barre reste à 0 % tant que le pair n'a pas accepté (BUG-9).
-    listen("ghost-send-await", () => {
-        $("#sendPct").textContent = "⏳ en attente de l'acceptation du destinataire…";
+        $("#sendPct").textContent = "🔎 tout est parti, empreinte du fichier : " + p + " %";
     });
     // Phase 3 : tout est arrivé, le pair relit le fichier pour vérifier l'empreinte (des minutes sur 200 Go).
     // « Annuler » n'arrêterait plus rien.
@@ -550,6 +542,11 @@ export function initTransfer() {
         const now = performance.now();
         const p = size ? Math.round((received / size) * 100) : 0;
         $("#recvBar").style.width = p + "%";
+        if (received === size) {
+            // Tout est là, sauf l'empreinte que l'expéditeur calcule encore : sans elle, rien n'est vérifié ni gardé.
+            $("#recvPct").textContent = "🔎 l'expéditeur finit de calculer l'empreinte…";
+            return;
+        }
         if (S.rT === 0) {
             S.rT = now;
             S.rB = received;

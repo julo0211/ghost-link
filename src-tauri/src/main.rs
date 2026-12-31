@@ -42,7 +42,6 @@ mod zip_neutre;
 use net::Net;
 use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager, State};
-use tunnel::etat::Signaler;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Mise à jour téléchargée en attente d'installation.
@@ -264,7 +263,7 @@ async fn open_group(state: State<'_, Net>, members: Vec<String>) -> Result<(), S
 }
 
 #[tauri::command]
-async fn send_gchat(state: State<'_, Net>, members: Vec<String>, gid: String, name: String, text: String) -> Result<Vec<String>, String> {
+async fn send_gchat(state: State<'_, Net>, members: Vec<String>, gid: String, name: String, text: String) -> Result<net::Pertes, String> {
     net::send_gchat(state.inner(), members, &gid, &name, &text).await.map_err(|e| e.to_string())
 }
 
@@ -346,7 +345,7 @@ async fn send_img(app: tauri::AppHandle, state: State<'_, Net>, author: String, 
 // paramètre) : les regrouper dans une struct changerait la forme de l'appel côté TypeScript.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-async fn send_gimg(app: tauri::AppHandle, state: State<'_, Net>, members: Vec<String>, gid: String, author: String, name: String, mime: String, data: Vec<u8>) -> Result<Vec<String>, String> {
+async fn send_gimg(app: tauri::AppHandle, state: State<'_, Net>, members: Vec<String>, gid: String, author: String, name: String, mime: String, data: Vec<u8>) -> Result<net::Pertes, String> {
     mime_image_accepte(&mime)?;
     let data = clean_inline_img(&app, &name, data, true).await;
     net::send_gimg(state.inner(), members, &gid, &author, &name, &mime, &data).await.map_err(|e| e.to_string())
@@ -855,6 +854,7 @@ async fn secours_restaurer(app: tauri::AppHandle, state: State<'_, Net>, part_a:
 #[tauri::command]
 async fn coffre_ouvrir(app: tauri::AppHandle, state: State<'_, Net>, phrase: String) -> Result<ApresCoffre, String> {
     let phrase = zeroize::Zeroizing::new(phrase.into_bytes());
+    state.securite.session_tardive.store(false, Ordering::SeqCst);
     let tpm_ajoute = state.securite.ouvrir(phrase, *state.perm.id().as_bytes()).await?;
     let mut avis = activer_masques(&app, state.inner()).await;
     avis.extend(net::acces_apres_ouverture(&state.settings, &state.securite, &net::chemin_acces()).await.err());
@@ -863,8 +863,15 @@ async fn coffre_ouvrir(app: tauri::AppHandle, state: State<'_, Net>, phrase: Str
     if net::premiere_ouverture_restauree() {
         avis.extend(avis_sans_puce(state.securite.protection().await.as_deref()));
     }
+    // Montée pendant l'ouverture, une session a pu se fermer sans `activer_masques` : son avis disparaît si la page se recharge.
+    if state.securite.session_tardive.swap(false, Ordering::SeqCst) && !avis.iter().any(|a| a == SESSION_ANONYME_FERMEE) {
+        avis.push(SESSION_ANONYME_FERMEE.into());
+    }
     Ok(ApresCoffre { tpm_ajoute, avis: (!avis.is_empty()).then(|| avis.join("  ")) })
 }
+
+/// Cette phrase survit au rechargement de la page (et s'écrit sur le disque) : ni nom ni code d'ami.
+const SESSION_ANONYME_FERMEE: &str = "La session en cours avait été ouverte coffre fermé, sans vérifier l'identité de l'ami : elle est fermée. Reconnectez-vous.";
 
 /// Juste après le coffre, avant tout le reste : d'ici là, tout message d'une session identifiée est refusé.
 /// Rend les avis. Le coffre reste ouvert quoi qu'il arrive ici.
@@ -883,16 +890,8 @@ async fn activer_masques(app: &tauri::AppHandle, net: &Net) -> Vec<String> {
     dits.extend(issue.err().map(|e| format!("Masques jetables indisponibles : {}.", e.trim_end_matches('.'))));
     // Fermée même si l'activation a échoué : la règle protège l'identité, pas le masque.
     if let Some(pair) = net::fermer_session_anonyme(&net.slot, &net.securite).await {
-        app.signaler(
-            "ghost-masque",
-            serde_json::json!({
-                "peer": tunnel::etat::code_de(&pair),
-                "quoi": "session-anonyme",
-                "texte": "La session avec {nom} avait été ouverte coffre fermé, sans vérifier son identité : elle est fermée. Reconnectez-vous.",
-            }),
-        );
-        // Cette phrase survit au rechargement de la page (et s'écrit sur le disque) : ni nom ni code d'ami.
-        dits.push("La session en cours avait été ouverte coffre fermé, sans vérifier l'identité de l'ami : elle est fermée. Reconnectez-vous.".into());
+        net::dire_session_anonyme(app, &pair, "session-anonyme");
+        dits.push(SESSION_ANONYME_FERMEE.into());
     }
     dits
 }
@@ -2888,6 +2887,8 @@ mod tests {
         // et elle seule.
         let ouverture = &src[src.find("async fn coffre_ouvrir(").unwrap()..];
         let ouverture = &ouverture[..ouverture.find("\n}").unwrap()];
+        assert!(ouverture.find("session_tardive.store(false").unwrap() < ouverture.find(".ouvrir(").unwrap(), "un vieux signal parlerait à tort");
+        assert!(ouverture.rfind("session_tardive.swap(false").unwrap() > ouverture.rfind(".await").unwrap(), "une session fermée après la question serait oubliée");
         let avis = ouverture.find("avis_sans_puce(state.securite.protection()").expect("la première ouverture ne le demande pas");
         assert!(ouverture[..avis].contains("if net::premiere_ouverture_restauree() {"), "demandé à chaque ouverture");
     }

@@ -657,6 +657,8 @@ impl ProtocolHandler for Ghost {
             lien,
             self.eph,
             Arc::clone(&self.masques),
+            Arc::clone(&self.securite),
+            None,
         )
         .await;
         Ok(())
@@ -1977,14 +1979,14 @@ async fn lire_type<R: AsyncReadExt + Unpin>(recv: &mut R) -> Option<u8> {
 pub(crate) const CHAT_MAX: usize = 256 * 1024;
 
 /// En-tête d'une offre de fichier, même format en 1-à-1 (KIND_FILE) et en groupe (GKIND_GFILE) :
-/// `[u64 id][u16 nom_len][nom][u64 taille][32 hash][u8 nflux]`. Le nom rendu est ASSAINI.
+/// `[u64 id][u16 nom_len][nom][u64 taille][u8 nflux]`. Le nom rendu est ASSAINI.
 /// `nflux` fait partie du format mais n'est pas utilisé : la réception suit les flux réels.
+/// L'empreinte du fichier vient après l'accord, sur le même flux : voir `lire_empreinte`.
 #[derive(Debug)]
 struct EnteteOffre {
     id: u64,
     nom: String,
     taille: u64,
-    hash: [u8; 32],
 }
 
 async fn lire_entete_offre<R: AsyncReadExt + Unpin>(recv: &mut R) -> anyhow::Result<EnteteOffre> {
@@ -1997,13 +1999,31 @@ async fn lire_entete_offre<R: AsyncReadExt + Unpin>(recv: &mut R) -> anyhow::Res
         let nbuf = lire_exactement(recv, u16::from_be_bytes(l2) as usize).await?;
         recv.read_exact(&mut b8).await?;
         let taille = u64::from_be_bytes(b8);
-        let mut hash = [0u8; 32];
-        recv.read_exact(&mut hash).await?;
         let mut nflux = [0u8; 1];
         recv.read_exact(&mut nflux).await?;
-        Ok(EnteteOffre { id, nom: sanitize(&String::from_utf8_lossy(&nbuf)), taille, hash })
+        Ok(EnteteOffre { id, nom: sanitize(&String::from_utf8_lossy(&nbuf)), taille })
     })
     .await?
+}
+
+/// Un signe de vie toutes les vingt secondes (`SIGNE_DE_VIE`), cela fait vingt-trois jours de calcul. Un pair qui en enverrait sans
+/// fin occuperait un cœur de ce PC, et « Annuler » n'aurait plus la main.
+const SIGNES_AU_PLUS: u64 = 100_000;
+
+/// Ce que l'expéditeur écrit sur le flux de l'offre une fois l'accord reçu, jamais avant : un octet nul de temps en temps tant que
+/// son calcul avance (`signes` les compte), puis `[1][32 empreinte SHA-256 du fichier]`. Sans délai propre : `attendre_les_octets`
+/// juge du silence.
+async fn lire_empreinte<R: AsyncReadExt + Unpin>(controle: &mut R, signes: &AtomicU64) -> std::io::Result<[u8; 32]> {
+    loop {
+        match controle.read_u8().await? {
+            0 if signes.fetch_add(1, Ordering::SeqCst) < SIGNES_AU_PLUS => {}
+            1 => break,
+            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+        }
+    }
+    let mut empreinte = [0u8; 32];
+    controle.read_exact(&mut empreinte).await?;
+    Ok(empreinte)
 }
 
 /// En-tête d'un flux de données, même format en 1-à-1 (KIND_FDATA) et en groupe (GKIND_GFDATA) :
@@ -2211,12 +2231,12 @@ async fn ouvrir_un_flux(lien: &Lien) -> anyhow::Result<(Envoi, Reception)> {
     lien.open_bi().await.map_err(|e| anyhow::anyhow!("ouverture du flux: {e}"))
 }
 
-/// Écrit une trame sur un flux à elle, en une écriture, puis ferme le flux.
-async fn ecrire_sur_un_flux(lien: &Lien, trame: &[u8]) -> anyhow::Result<()> {
+/// Écrit une trame sur un flux à elle, en une écriture, puis ferme le flux. Rendu fermé : `Envoi::arrive` dit s'il est arrivé.
+async fn ecrire_sur_un_flux(lien: &Lien, trame: &[u8]) -> anyhow::Result<Envoi> {
     let (mut send, _retour) = ouvrir_un_flux(lien).await?;
-    send.write_all(trame).await.map_err(|e| anyhow::anyhow!("envoi: {e}"))?;
-    send.shutdown().await.map_err(|e| anyhow::anyhow!("fin de l'envoi: {e}"))?;
-    Ok(())
+    send.write_all(trame).await.map_err(echec_d_envoi)?;
+    send.shutdown().await.map_err(echec_d_envoi)?;
+    Ok(send)
 }
 
 /// Liens du maillage vers ceux des membres donnés qui sont reliés, chacun avec son code.
@@ -2254,22 +2274,36 @@ pub async fn personne_reliee(settings: &Settings, securite: &Securite, members: 
     format!("{PERSONNE_RELIEE}{reglage}")
 }
 
-/// Où une diffusion au groupe est arrivée, parmi les membres reliés.
+/// Les membres reliés (leurs codes) qui n'ont pas, ou peut-être pas, un message de l'utilisateur : sa bulle les nomme.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct Pertes {
+    /// Ils ne l'ont pas : leur lien venait de tomber, ou leur application a refusé l'image en route.
+    manques: Vec<String>,
+    /// C'est parti, et leur lien est tombé avant leur réponse : personne ne sait s'ils l'ont.
+    incertains: Vec<String>,
+}
+
+/// Où une diffusion au groupe est partie, parmi les membres reliés.
 #[derive(Default)]
 struct Remise {
     atteints: usize,
-    /// Codes de ceux qui ne l'ont pas : leur lien vient de tomber.
-    manques: Vec<String>,
+    pertes: Pertes,
     /// Le dernier échec.
     echec: Option<String>,
 }
 
 impl Remise {
-    fn noter(&mut self, code: String, issue: Result<(), String>) {
+    /// `Ok(false)` : parti, sans qu'on sache s'il est arrivé.
+    fn noter(&mut self, code: String, issue: Result<bool, String>) {
         match issue {
-            Ok(()) => self.atteints += 1,
+            Ok(arrive) => {
+                self.atteints += 1;
+                if !arrive {
+                    self.pertes.incertains.push(code);
+                }
+            }
             Err(m) => {
-                self.manques.push(code);
+                self.pertes.manques.push(code);
                 self.echec = Some(m);
             }
         }
@@ -2285,36 +2319,44 @@ impl Remise {
     }
 
     /// Un message que l'utilisateur écrit (texte, image) doit partir chez quelqu'un : sans membre relié,
-    /// l'interface l'afficherait comme envoyé. Rend les membres manqués, qu'elle nomme.
-    async fn chez_quelqu_un(self, settings: &Settings, securite: &Securite, members: &[String]) -> anyhow::Result<Vec<String>> {
+    /// l'interface l'afficherait comme envoyé.
+    async fn chez_quelqu_un(self, settings: &Settings, securite: &Securite, members: &[String]) -> anyhow::Result<Pertes> {
         if self.atteints == 0 {
             anyhow::bail!(personne_reliee(settings, securite, members).await);
         }
-        Ok(self.manques)
+        Ok(self.pertes)
     }
 }
 
-/// Diffuse une trame aux membres reliés par les cellules de chaque lien, tous en même temps
-/// (chaque lien a son propre rythme). Personne de relié : personne d'atteint, et une trame de service
-/// s'arrête là.
-async fn diffuser(mesh: &Mesh, members: &[String], trame: Trame, conversation: bool) -> anyhow::Result<Remise> {
-    let trame = Arc::new(trame);
-    let envois: Vec<_> = liens_du_groupe(mesh, members)
-        .into_iter()
-        .map(|(code, lien)| {
-            let trame = Arc::clone(&trame);
-            (code, tokio::spawn(async move { lien.envoyer_trame(&trame, conversation).await }))
-        })
-        .collect();
+/// Un envoi par membre relié, tous en même temps (chaque lien a son propre rythme).
+async fn chez_chacun<F>(mesh: &Mesh, members: &[String], envoyer: impl Fn(Lien) -> F) -> anyhow::Result<Remise>
+where
+    F: std::future::Future<Output = Result<bool, String>> + Send + 'static,
+{
+    let envois: Vec<_> = liens_du_groupe(mesh, members).into_iter().map(|(code, lien)| (code, tokio::spawn(envoyer(lien)))).collect();
     let mut remise = Remise::default();
     for (code, e) in envois {
-        let issue = match e.await {
-            Ok(r) => r.map_err(|m| m.to_string()),
-            Err(_) => Err("envoi interrompu".to_string()),
-        };
-        remise.noter(code, issue);
+        remise.noter(code, e.await.unwrap_or_else(|_| Err("envoi interrompu".to_string())));
     }
     remise.au_mieux()
+}
+
+/// Diffuse une trame aux membres reliés par les cellules de chaque lien. Personne de relié : personne d'atteint, et une trame de
+/// service s'arrête là. `conversation` : un message de l'utilisateur, dont on attend que chacun l'ait lu, ou que son lien tombe.
+async fn diffuser(mesh: &Mesh, members: &[String], trame: Trame, conversation: bool) -> anyhow::Result<Remise> {
+    let trame = Arc::new(trame);
+    chez_chacun(mesh, members, |lien| {
+        let trame = Arc::clone(&trame);
+        async move {
+            let issue = if conversation {
+                lien.envoyer_trame_lue(&trame, true).await
+            } else {
+                lien.envoyer_trame(&trame, false).await.map(|()| true)
+            };
+            issue.map_err(|m| m.to_string())
+        }
+    })
+    .await
 }
 
 /// Un message du groupe vient d'arriver ou de partir : la couverture démarre ou se prolonge sur
@@ -2806,8 +2848,11 @@ async fn run_mesh_conn(s: Arc<dyn Signaler>, mesh: Mesh, settings: Settings, vid
                                 }
                                 Err(r) => signaler_refus_image(&*s, &refus_img, &from, &anyhow::Error::from(RefusImage::from(&r))),
                             },
-                            // Refus volontaire : le dire (sinon l'image n'arrive jamais, sans trace).
-                            Err(e) => signaler_refus_image(&*s, &refus_img, &from, &e),
+                            // Refus volontaire : le dire des deux côtés (sinon l'image n'arrive jamais, sans trace).
+                            Err(e) => {
+                                recv.refuser();
+                                signaler_refus_image(&*s, &refus_img, &from, &e);
+                            }
                         }
                     } else if kind == GKIND_GFILE {
                         lien.noter_conversation();
@@ -3036,29 +3081,33 @@ pub async fn open_group(net: &Net, members: Vec<String>) {
     }
 }
 
-/// Diffuse un message de channel aux membres du groupe présents dans le maillage. Rend les codes de ceux
-/// qui ne l'ont pas eu ; erreur s'il n'est parti chez personne.
-pub async fn send_gchat(net: &Net, members: Vec<String>, gid: &str, author: &str, text: &str) -> anyhow::Result<Vec<String>> {
+/// Diffuse un message de channel aux membres du groupe présents dans le maillage. Rend la main quand chacun l'a lu, ou que sa
+/// liaison est tombée : trois minutes au plus. Erreur, tout de suite, s'il n'est parti chez personne.
+pub async fn send_gchat(net: &Net, members: Vec<String>, gid: &str, author: &str, text: &str) -> anyhow::Result<Pertes> {
     let m = MessageGroupe::Chat { gid: gid.to_string(), auteur: author.to_string(), texte: text.to_string() };
     diffuser_texte(&net.mesh, &net.settings, &net.securite, &members, m.trame()?).await
 }
 
-async fn diffuser_texte(mesh: &Mesh, settings: &Settings, securite: &Securite, members: &[String], trame: Trame) -> anyhow::Result<Vec<String>> {
+async fn diffuser_texte(mesh: &Mesh, settings: &Settings, securite: &Securite, members: &[String], trame: Trame) -> anyhow::Result<Pertes> {
     diffuser(mesh, members, trame, true).await?.chez_quelqu_un(settings, securite, members).await
 }
 
 /// Diffuse une image inline (octets) aux membres du groupe présents. Même contrat qu'un texte.
-pub async fn send_gimg(net: &Net, members: Vec<String>, gid: &str, author: &str, name: &str, mime: &str, data: &[u8]) -> anyhow::Result<Vec<String>> {
-    diffuser_image(&net.mesh, &net.settings, &net.securite, &members, &trame_image(GKIND_GIMG, &[gid, author, name, mime], data)?).await
+pub async fn send_gimg(net: &Net, members: Vec<String>, gid: &str, author: &str, name: &str, mime: &str, data: &[u8]) -> anyhow::Result<Pertes> {
+    diffuser_image(&net.mesh, &net.settings, &net.securite, &members, trame_image(GKIND_GIMG, &[gid, author, name, mime], data)?).await
 }
 
-async fn diffuser_image(mesh: &Mesh, settings: &Settings, securite: &Securite, members: &[String], image: &[u8]) -> anyhow::Result<Vec<String>> {
-    let mut remise = Remise::default();
-    for (code, lien) in liens_du_groupe(mesh, members) {
-        lien.noter_conversation();
-        remise.noter(code, ecrire_sur_un_flux(&lien, image).await.map_err(|e| e.to_string()));
-    }
-    remise.au_mieux()?.chez_quelqu_un(settings, securite, members).await
+async fn diffuser_image(mesh: &Mesh, settings: &Settings, securite: &Securite, members: &[String], image: Vec<u8>) -> anyhow::Result<Pertes> {
+    let image = Arc::new(image);
+    let remise = chez_chacun(mesh, members, |lien| {
+        let image = Arc::clone(&image);
+        async move {
+            lien.noter_conversation();
+            let mut flux = ecrire_sur_un_flux(&lien, &image).await.map_err(|e| e.to_string())?;
+            flux.recue().await.map_err(|e| e.to_string()) // sur son PC ; un texte, lui, attend que son application l'ait lu
+        }
+    });
+    remise.await?.chez_quelqu_un(settings, securite, members).await
 }
 
 /// Diffuse le roster à jour d'un groupe aux membres présents (ajout de membres → ils
@@ -3103,7 +3152,7 @@ pub async fn send_voice_presence(net: &Net, members: Vec<String>, gid: &str, in_
 pub async fn send_signal(net: &Net, peer: &str, data: &str) -> anyhow::Result<()> {
     let conn = net.mesh.lock().unwrap_or_else(|e| e.into_inner()).get(peer.trim()).map(|e| e.conn.clone());
     let conn = conn.ok_or_else(|| anyhow::anyhow!("pair non connecté"))?;
-    ecrire_sur_un_flux(&conn, &MessageGroupe::Signal { donnees: data.to_string() }.trame()?).await
+    ecrire_sur_un_flux(&conn, &MessageGroupe::Signal { donnees: data.to_string() }.trame()?).await.map(drop)
 }
 
 /// Se termine avec le flux qui a porté une offre. Erreur : l'expéditeur a renoncé, ou la liaison est coupée ; sinon il
@@ -3131,7 +3180,7 @@ fn fin_sans_fichier(nom: &str, raison: &str) -> (&'static str, serde_json::Value
     }
 }
 
-/// Relit un fichier reçu en entier : est-ce bien celui de l'offre ? Erreur : pourquoi il n'est pas gardé. Des minutes sur
+/// Relit un fichier reçu en entier : est-ce bien celui qu'on nous a envoyé ? Erreur : pourquoi il n'est pas gardé. Des minutes sur
 /// 200 Go : « Annuler » les arrête aussi.
 async fn verifier_le_recu(
     provisoire: &Path,
@@ -3140,7 +3189,7 @@ async fn verifier_le_recu(
     annulee: &Arc<AtomicBool>,
     avance: impl FnMut(u64) + Send + 'static,
 ) -> Result<PathBuf, &'static str> {
-    match sha256_file_prog(provisoire, Some(annulee), avance).await {
+    match sha256_file_prog(provisoire, None, Some(annulee), avance).await {
         _ if annulee.load(Ordering::SeqCst) => Err("annulee"),
         Ok(h) if h == *empreinte => nommer(provisoire, nom).await.ok_or("ecriture"),
         Ok(_) => Err("corrompu"),
@@ -3226,17 +3275,21 @@ impl AttenteOctets {
     }
 }
 
-/// Attend les octets d'un fichier accepté, à deux comme au groupe (les flux de données remplissent `inb`). Erreur :
-/// pourquoi ils ne viendront plus, ou « ecriture » : ce PC n'a pas pu les écrire. `controle` est le flux qui a porté l'offre.
+/// Attend les octets d'un fichier accepté, à deux comme au groupe (les flux de données remplissent `inb`), et son empreinte, qui
+/// vient par `controle`, le flux de l'offre. Erreur : pourquoi ils ne viendront plus, ou « ecriture » : ce PC n'a pas pu les écrire.
 async fn attendre_les_octets<R: AsyncReadExt + Unpin>(
     inb: &Inbound,
     lien: &Lien,
     controle: &mut R,
     annulee: &AtomicBool,
     mut avance: impl FnMut(u64),
-) -> Result<(), &'static str> {
+) -> Result<[u8; 32], &'static str> {
     let mut attente = AttenteOctets::depuis(std::time::Instant::now());
-    let fin = fin_du_controle(controle);
+    let (signes, empreinte) = (AtomicU64::new(0), std::sync::OnceLock::new());
+    let fin = async {
+        let _ = empreinte.set(lire_empreinte(controle, &signes).await?);
+        fin_du_controle(controle).await // il peut encore renoncer
+    };
     tokio::pin!(fin);
     let (mut fini, mut renonce) = (false, false);
     let issue = loop {
@@ -3247,13 +3300,15 @@ async fn attendre_les_octets<R: AsyncReadExt + Unpin>(
             break Err("ecriture");
         }
         let recus = inb.received.load(Ordering::SeqCst);
-        if recus >= inb.size {
-            break Ok(());
+        if let (true, Some(h)) = (recus >= inb.size, empreinte.get()) {
+            break Ok(*h);
         }
         if renonce {
             break Err("expediteur");
         }
-        if let Some(pourquoi) = attente.abandon(recus, lien.close_reason().is_some(), std::time::Instant::now()) {
+        // Un octet reçu, ou un signe de vie de son calcul : il est toujours là.
+        let signe = recus.saturating_add(signes.load(Ordering::SeqCst));
+        if let Some(pourquoi) = attente.abandon(signe, lien.close_reason().is_some(), std::time::Instant::now()) {
             break Err(pourquoi);
         }
         avance(recus);
@@ -3335,7 +3390,7 @@ async fn recv_gfile<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     inbounds: &Inbounds,
 ) -> anyhow::Result<()> {
     // En-tête (flux de contrôle), même format qu'en 1-à-1 : voir lire_entete_offre.
-    let EnteteOffre { id, nom: name, taille: size, hash } = lire_entete_offre(recv).await?;
+    let EnteteOffre { id, nom: name, taille: size } = lire_entete_offre(recv).await?;
 
     // SEC-2 : refuser si l'espace disque libre est insuffisant.
     if let Some(free) = place_insuffisante(&settings.recv_dir(), size) {
@@ -3381,7 +3436,7 @@ async fn recv_gfile<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     let arrive = attendre_les_octets(&inb, lien, recv, &jamais, |_| {}).await;
     inbounds.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let issue = match arrive {
-        Ok(()) => verifier_le_recu(&provisoire, &name, &hash, &jamais, |_| {}).await,
+        Ok(hash) => verifier_le_recu(&provisoire, &name, &hash, &jamais, |_| {}).await,
         Err(raison) => Err(raison),
     };
     match issue {
@@ -3408,6 +3463,13 @@ pub async fn send_gfile(net: &Net, members: Vec<String>, path: &str) -> anyhow::
     envoyer_aux_membres(Arc::new(net.app.clone()), conns, path).await
 }
 
+/// Taille d'un fichier à envoyer, ouvert pour de bon : Windows la donne aussi pour un fichier qu'un autre programme garde pour lui,
+/// et l'échec n'arriverait qu'après l'accord du destinataire.
+async fn taille_lisible(chemin: &Path) -> anyhow::Result<u64> {
+    let lue = async { tokio::fs::File::open(chemin).await?.metadata().await };
+    Ok(lue.await.map_err(|e| anyhow::anyhow!("lecture du fichier impossible : {e}"))?.len())
+}
+
 /// `send_gfile`, une fois trouvés les liens des membres reliés.
 async fn envoyer_aux_membres(s: Arc<dyn Signaler>, conns: Vec<(String, Lien)>, path: &str) -> anyhow::Result<usize> {
     let p = Path::new(path);
@@ -3419,25 +3481,18 @@ async fn envoyer_aux_membres(s: Arc<dyn Signaler>, conns: Vec<(String, Lien)>, p
         .unwrap_or("fichier")
         .to_string();
     let a_lire = Arc::new(prepare_meta(&*s, path, &name, true).await);
-    let size = tokio::fs::metadata(a_lire.chemin())
-        .await
-        .map_err(|e| anyhow::anyhow!("fichier introuvable: {e}"))?
-        .len();
-    // Le hash est identique pour tous les destinataires : le calculer UNE fois ici
-    // (une seule lecture du fichier) plutôt qu'une fois par tâche send_one_gfile.
-    let hash = sha256_file(a_lire.chemin(), None).await?;
+    let taille = taille_lisible(a_lire.chemin()).await?;
+    let fichier = Arc::new(FichierDeGroupe { a_lire, nom: name, taille, empreinte: Default::default() });
     let n = conns.len();
     for (peer, conn) in conns {
-        let name = name.clone();
-        let a_lire = a_lire.clone();
-        let s = Arc::clone(&s);
+        let (fichier, s) = (Arc::clone(&fichier), Arc::clone(&s));
         tokio::spawn(async move {
             // Le résultat était jeté (`let _ =`) : si tout le monde refusait, l'expéditeur
             // lisait quand même « 📎 Fichier envoyé au groupe ».
-            let r = send_one_gfile(&conn, a_lire.chemin(), &name, size, hash).await;
+            let r = send_one_gfile(&conn, &fichier).await;
             s.signaler(
                 "ghost-gsend-result",
-                serde_json::json!({ "name": name, "peer": peer, "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()) }),
+                serde_json::json!({ "name": fichier.nom, "peer": peer, "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()) }),
             );
         });
     }
@@ -3498,28 +3553,135 @@ async fn prepare_meta(s: &dyn Signaler, path: &str, name: &str, groupe: bool) ->
     }
 }
 
-async fn send_one_gfile(conn: &Lien, path: &Path, name: &str, size: u64, hash: [u8; 32]) -> anyhow::Result<()> {
+/// L'empreinte SHA-256 d'un fichier, calculée pendant qu'il part. Avant, le calcul précédait l'offre : sur un fichier de 200 Go, le
+/// destinataire ne voyait rien pendant des minutes. Le calcul s'arrête quand plus personne ne l'attend.
+#[derive(Clone)]
+struct Empreinte {
+    /// Octets lus, et l'issue une fois le calcul fini.
+    etat: tokio::sync::watch::Receiver<(u64, Option<Result<[u8; 32], String>>)>,
+    _arret: Arc<ArretSiLachee>,
+}
+
+struct ArretSiLachee(Arc<AtomicBool>);
+
+impl Drop for ArretSiLachee {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Un signe de vie au plus tous les vingt secondes : le destinataire renonce après cinq minutes de silence (`AttenteOctets`), et le
+/// calcul peut finir bien après le dernier octet (disque lent, réseau rapide).
+const SIGNE_DE_VIE: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Empreinte {
+    /// Celle des `taille` premiers octets, ceux de l'offre : un journal a pu s'allonger depuis. `a_lire` n'est lâché qu'à la fin du
+    /// calcul : c'est peut-être une copie, effacée alors.
+    fn calculer(a_lire: Arc<ALire>, taille: u64) -> Self {
+        let (dire, etat) = tokio::sync::watch::channel((0, None));
+        let arret = Arc::new(AtomicBool::new(false));
+        let garde = Arc::new(ArretSiLachee(Arc::clone(&arret)));
+        tokio::spawn(async move {
+            let dire = Arc::new(dire);
+            let avance = {
+                let dire = Arc::clone(&dire);
+                move |lus| dire.send_modify(|e| e.0 = lus)
+            };
+            let issue = sha256_file_prog(a_lire.chemin(), Some(taille), Some(&arret), avance).await.map_err(|e| e.to_string());
+            dire.send_modify(|e| e.1 = Some(issue));
+        });
+        Self { etat, _arret: garde }
+    }
+
+    /// `annoncer`, sauf si le destinataire renonce ou si la liaison tombe d'ici là. Un échec abandonne aussitôt le flux de l'offre : le
+    /// destinataire cesse d'attendre, et les tranches s'arrêtent avec lui au lieu de partir pour rien.
+    async fn donner(self, envoi: &mut Envoi, avance: impl FnMut(u64)) -> anyhow::Result<()> {
+        let abandon = envoi.abandonne();
+        let issue = tokio::select! {
+            biased;
+            issue = self.annoncer(envoi, avance) => issue,
+            e = abandon => Err(echec_d_envoi(e)),
+        };
+        if issue.is_err() {
+            envoi.reset(0u32.into());
+        }
+        issue
+    }
+
+    /// Donne l'empreinte au destinataire, sur le flux de l'offre, dès qu'elle est prête : en général bien avant le dernier octet.
+    /// `avance` reçoit les octets lus d'ici là.
+    async fn annoncer<W: AsyncWriteExt + Unpin>(mut self, envoi: &mut W, mut avance: impl FnMut(u64)) -> anyhow::Result<()> {
+        let (mut signe, mut lus) = (tokio::time::Instant::now(), 0);
+        loop {
+            let (fait, issue) = self.etat.borrow_and_update().clone();
+            if let Some(issue) = issue {
+                let empreinte = issue.map_err(|e| anyhow::anyhow!(e))?;
+                envoi.write_all(&[&[1][..], &empreinte].concat()).await.map_err(echec_d_envoi)?;
+                return envoi.flush().await.map_err(echec_d_envoi);
+            }
+            if fait > lus {
+                lus = fait;
+                avance(fait);
+                if signe.elapsed() >= SIGNE_DE_VIE {
+                    envoi.write_all(&[0]).await.map_err(echec_d_envoi)?;
+                    envoi.flush().await.map_err(echec_d_envoi)?;
+                    signe = tokio::time::Instant::now();
+                }
+            }
+            self.etat.changed().await.map_err(|_| anyhow::anyhow!("calcul d'empreinte interrompu"))?;
+        }
+    }
+}
+
+/// Attend que toutes les tranches soient parties, et l'empreinte avec elles. Une tranche qui échoue suffit ; elles finissent toutes
+/// d'elles-mêmes, « Annuler » compris : abandonnées en route, elles laisseraient partir ce que QUIC garde encore. L'échec du calcul
+/// passe avant le leur, qui n'en est que la suite (`Empreinte::donner`).
+async fn tout_est_parti(tranches: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>, empreinte: impl std::future::Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    let tranches = async {
+        let mut issue = Ok(());
+        for t in tranches {
+            issue = issue.and(t.await.unwrap_or_else(|e| Err(anyhow::anyhow!("tâche d'envoi: {e}"))));
+        }
+        issue
+    };
+    let mut perdue = Ok(());
+    let issue = tokio::try_join!(tranches, async {
+        perdue = empreinte.await;
+        Ok(())
+    });
+    perdue.and(issue.map(|_| ()))
+}
+
+/// Un fichier proposé aux membres d'un groupe. L'empreinte est la même pour tous : lue une fois, à partir du premier accord.
+struct FichierDeGroupe {
+    a_lire: Arc<ALire>,
+    nom: String,
+    taille: u64,
+    empreinte: std::sync::OnceLock<Empreinte>,
+}
+
+async fn send_one_gfile(conn: &Lien, fichier: &FichierDeGroupe) -> anyhow::Result<()> {
+    let (path, name, size) = (fichier.a_lire.chemin(), fichier.nom.as_str(), fichier.taille);
     conn.noter_conversation();
-    // Flux de CONTRÔLE : entête + accord. Les octets passent par N flux GKIND_GFDATA parallèles.
-    // Le hash est calculé une seule fois par l'appelant (send_gfile) et partagé.
+    // Flux de CONTRÔLE : entête, accord, empreinte. Les octets passent par N flux GKIND_GFDATA parallèles.
     let id = FILE_SEQ.fetch_add(1, Ordering::SeqCst);
     let nstreams = STREAMS.load(Ordering::SeqCst).clamp(1, 8);
     let (mut send, mut recv) = conn
         .open_bi()
         .await
         .map_err(|e| anyhow::anyhow!("flux: {e}"))?;
-    let mut head = Vec::with_capacity(1 + 8 + 2 + name.len() + 8 + 32 + 1);
+    let mut head = Vec::with_capacity(1 + 8 + 2 + name.len() + 8 + 1);
     head.push(GKIND_GFILE);
     head.extend_from_slice(&id.to_be_bytes());
     let nb = name.as_bytes();
     head.extend_from_slice(&(nb.len() as u16).to_be_bytes());
     head.extend_from_slice(nb);
     head.extend_from_slice(&size.to_be_bytes());
-    head.extend_from_slice(&hash);
     head.push(nstreams as u8);
     send.write_all(&head).await.map_err(echec_d_envoi)?;
     // Attendre la décision du destinataire (accepté / refusé) avant d'envoyer les octets.
     attendre_l_accord(&mut recv).await?;
+    let empreinte = fichier.empreinte.get_or_init(|| Empreinte::calculer(Arc::clone(&fichier.a_lire), size)).clone();
     // Découper en NSTREAMS tranches contiguës, une par flux parallèle.
     let part = size.div_ceil(nstreams);
     let mut tasks = Vec::new();
@@ -3531,23 +3693,7 @@ async fn send_one_gfile(conn: &Lien, path: &Path, name: &str, size: u64, hash: [
         let len = std::cmp::min(part, size - offset);
         tasks.push(tokio::spawn(send_one_gpart(conn.clone(), id, offset, len, path.to_path_buf())));
     }
-    let mut first_err: Option<anyhow::Error> = None;
-    for t in tasks {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(anyhow::anyhow!("tâche d'envoi: {e}"));
-                }
-            }
-        }
-    }
-    if let Some(e) = first_err {
+    if let Err(e) = tout_est_parti(tasks, empreinte.donner(&mut send, |_| {})).await {
         send.reset(0u32.into());
         return Err(e);
     }
@@ -4001,6 +4147,8 @@ pub async fn connect(net: &Net, input: &str) -> anyhow::Result<String> {
     let is_friend = net.settings.friends.lock().unwrap_or_else(|e| e.into_inner()).contains(&target);
     let ep = if is_friend { net.perm.clone() } else { net.eph.lock().await.endpoint.clone() };
     let (pair, id_local, ephemere) = (*addr.id.as_bytes(), *ep.id().as_bytes(), !is_friend);
+    // « N'accepter que mes amis appairés » dit qui peut m'appeler, pas qui j'appelle : cette session ne se ferme que si on l'allume d'ici là.
+    let allumages = net.securite.appaires_allumages();
     let mut deuxieme_essai = false;
     let conn = loop {
         // Le tour AVANT la connexion : voir `tunnel::etat::Pupitre`.
@@ -4037,8 +4185,8 @@ pub async fn connect(net: &Net, input: &str) -> anyhow::Result<String> {
     // Un non-ami a été composé depuis l'identité ÉPHÉMÈRE (cf. plus haut) : la session vit
     // avec cet endpoint, rotate_eph devra la fermer proprement.
     let via_eph = !is_friend;
-    let masques = Arc::clone(&net.masques);
-    tokio::spawn(async move { run_conn(Arc::new(app2), slot2, rc, st, conn, via_eph, masques).await });
+    let (masques, securite) = (Arc::clone(&net.masques), Arc::clone(&net.securite));
+    tokio::spawn(async move { run_conn(Arc::new(app2), slot2, rc, st, conn, via_eph, masques, securite, Some(allumages)).await });
     Ok(peer)
 }
 
@@ -4123,26 +4271,18 @@ async fn ouvrir_reception(inbounds: &Inbounds, id: u64, settings: &Settings, nom
     Ok((inb, dest, marque))
 }
 
-/// SHA-256 d'un fichier (vérification d'intégrité après réassemblage multi-flux).
-async fn sha256_file(path: &Path, cancel: Option<&Arc<AtomicBool>>) -> anyhow::Result<[u8; 32]> {
-    sha256_file_prog(path, cancel, |_| {}).await
-}
-
-/// Comme `sha256_file`, et rapporte les octets déjà hachés (~4 fois par seconde).
-///
-/// Sur un fichier de 200 Go ce calcul dure des minutes (mesuré : 1,2 Go/s sur un i7-14700K
-/// avec le fichier en cache, donc ≥ 2,8 min ; un disque ordinaire est bien plus lent) et le
-/// pair n'est PAS prévenu avant sa fin (l'empreinte est dans l'entête de l'offre). L'envoyeur
-/// affichait « en attente d'acceptation » pendant tout ce temps : le receveur ne voyait rien,
-/// l'envoyeur croyait à une attente de réponse. Sans progression, impossible de savoir.
+/// SHA-256 d'un fichier : l'expéditeur l'annonce, le destinataire relit ce qu'il a reçu. Rapporte les octets déjà hachés (~4 fois par
+/// seconde) : sur un fichier de 200 Go ce calcul dure des minutes (mesuré : 1,2 Go/s sur un i7-14700K avec le fichier en cache, donc
+/// ≥ 2,8 min ; un disque ordinaire est bien plus lent). `limite` : ses premiers octets seulement, et il doit les avoir.
 async fn sha256_file_prog(
     path: &Path,
+    limite: Option<u64>,
     cancel: Option<&Arc<AtomicBool>>,
     on_progress: impl FnMut(u64) + Send + 'static,
 ) -> anyhow::Result<[u8; 32]> {
     let path = path.to_path_buf();
     let cancel = cancel.cloned();
-    tokio::task::spawn_blocking(move || sha256_blocking(&path, cancel.as_ref(), on_progress))
+    tokio::task::spawn_blocking(move || sha256_blocking(&path, limite, cancel.as_ref(), on_progress))
         .await
         .map_err(|e| anyhow::anyhow!("calcul d'empreinte interrompu: {e}"))?
 }
@@ -4152,6 +4292,7 @@ async fn sha256_file_prog(
 /// lecture suivante — le disque restait inactif pendant tout le calcul).
 fn sha256_blocking(
     path: &Path,
+    limite: Option<u64>,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_progress: impl FnMut(u64),
 ) -> anyhow::Result<[u8; 32]> {
@@ -4159,7 +4300,7 @@ fn sha256_blocking(
     use std::io::Read;
     const BLOC: usize = 4 << 20;
     let illisible = |e: std::io::Error| anyhow::anyhow!("lecture du fichier impossible : {e}");
-    let mut f = std::fs::File::open(path).map_err(illisible)?;
+    let mut f = std::fs::File::open(path).map_err(illisible)?.take(limite.unwrap_or(u64::MAX));
     // Canal borné : le lecteur ne prend jamais plus de ~12 Mio d'avance.
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(3);
     let lecteur = std::thread::spawn(move || loop {
@@ -4204,6 +4345,9 @@ fn sha256_blocking(
     drop(rx); // débloque le lecteur s'il attend de la place dans le canal
     let _ = lecteur.join();
     res?;
+    if limite.is_some_and(|l| fait < l) {
+        return Err(illisible(std::io::ErrorKind::UnexpectedEof.into()));
+    }
     on_progress(fait);
     let out = h.finalize();
     let mut arr = [0u8; 32];
@@ -4254,7 +4398,9 @@ async fn demarrer_masque(s: Arc<dyn Signaler>, masques: &Arc<Masques>, lien: &Li
     Some((GardeTache(reprise.abort_handle()), garde))
 }
 
-async fn run_conn(s: Arc<dyn Signaler>, slot: Slot, recv_cancel: Arc<AtomicBool>, settings: Settings, connection: Lien, via_eph: bool, masques: Arc<Masques>) {
+/// `appel` : si c'est l'utilisateur qui appelle, `Securite::appaires_allumages` à son clic.
+#[allow(clippy::too_many_arguments)]
+async fn run_conn(s: Arc<dyn Signaler>, slot: Slot, recv_cancel: Arc<AtomicBool>, settings: Settings, connection: Lien, via_eph: bool, masques: Arc<Masques>, securite: Arc<Securite>, appel: Option<u64>) {
     let peer = connection.remote_id().to_string();
     let (mygen, remplacee) = {
         let mut g = slot.lock().await;
@@ -4276,6 +4422,14 @@ async fn run_conn(s: Arc<dyn Signaler>, slot: Slot, recv_cancel: Arc<AtomicBool>
     }
     signaler_tls(&*s, &connection, "session");
     s.signaler("ghost-connected", peer.as_str().into());
+    // Dans cet ordre, inscrite puis relue : le coffre a pu s'ouvrir, ou « N'accepter que mes amis appairés » s'allumer, pendant
+    // la poignée de main. Plus tôt, la coupure qui suit ces gestes ne trouvait pas la session. Fermée ici, elle finit plus bas.
+    let ecartee = appel.is_none_or(|n| n != securite.appaires_allumages()) && refuser_non_appaire(&*s, &securite, &connection).await;
+    if !ecartee && anonyme_d_un_ami(&connection, &securite).await {
+        connection.close(0u32.into(), FERMETURE_ANONYME);
+        securite.session_tardive.store(true, Ordering::SeqCst);
+        dire_session_anonyme(&*s, connection.remote_id().as_bytes(), "session-tardive");
+    }
     // Après `ghost-connected` (l'interface n'applique un avis du masque qu'à la session affichée), avant la
     // boucle (le premier défi part avant tout le reste). Les gardes tombent au retour comme à l'abandon :
     // `let _gardes`, jamais `let _`, qui les détruirait sur-le-champ.
@@ -4352,15 +4506,15 @@ async fn run_conn(s: Arc<dyn Signaler>, slot: Slot, recv_cancel: Arc<AtomicBool>
                     lien.noter_conversation();
 
                     // KIND_FILE (flux de contrôle d'un transfert multi-flux) :
-                    // [u64 id][u16 nom_len][nom][u64 taille][32 hash][u8 nflux]
+                    // [u64 id][u16 nom_len][nom][u64 taille][u8 nflux], puis, après l'accord, l'empreinte (`lire_empreinte`)
                     // NE PAS effacer ici l'annulation de l'utilisateur : ce code s'exécute pour
                     // CHAQUE flux KIND_FILE du pair, avant l'analyse de l'entête et avant tout
                     // consentement. Un pair qui ouvrait des flux d'un octet (0x01) pendant un
                     // transfert annulé effaçait l'annulation avant que la boucle de réception
                     // (60 ms) ne la lise : le fichier arrivait quand même (audit 2026-11). Elle
                     // n'est remise à zéro qu'APRÈS l'acceptation d'une offre, plus bas.
-                    let (id, name, size, hash) = match lire_entete_offre(&mut recv).await {
-                        Ok(e) => (e.id, e.nom, e.taille, e.hash),
+                    let (id, name, size) = match lire_entete_offre(&mut recv).await {
+                        Ok(e) => (e.id, e.nom, e.taille),
                         Err(_) => return,
                     };
 
@@ -4423,7 +4577,7 @@ async fn run_conn(s: Arc<dyn Signaler>, slot: Slot, recv_cancel: Arc<AtomicBool>
                     .await;
                     inbounds.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     let issue = match arrive {
-                        Ok(()) => {
+                        Ok(hash) => {
                             // La barre reste à 100 % pendant la relecture : sa progression dit pourquoi.
                             let (s_v, n_v) = (Arc::clone(&s), name.clone());
                             let relecture = move |fait| {
@@ -4498,37 +4652,23 @@ pub async fn send_file(
         .and_then(|s| s.to_str())
         .unwrap_or("fichier")
         .to_string();
-    let a_lire = prepare_meta(&*s, path, &name, false).await;
+    let a_lire = Arc::new(prepare_meta(&*s, path, &name, false).await);
     let p = a_lire.chemin();
-    let size = tokio::fs::metadata(p)
-        .await
-        .map_err(|e| anyhow::anyhow!("fichier introuvable: {e}"))?
-        .len();
+    let size = taille_lisible(p).await?;
 
-    // Empreinte SHA-256 du fichier : le pair vérifiera l'intégrité après réassemblage.
-    // Elle voyage dans l'entête de l'offre : le pair n'est donc prévenu QU'APRÈS ce calcul.
-    // On rapporte sa progression (`ghost-send-hashing`) au lieu d'annoncer « en attente
-    // d'acceptation » — ce que l'UI affichait pendant tout le calcul, soit des minutes sur un
-    // gros fichier, alors que personne n'avait encore rien reçu. L'annulation reste réactive.
-    let (s_h, name_h) = (Arc::clone(&s), name.clone());
-    let dire = move |fait| {
-        s_h.signaler("ghost-send-hashing", serde_json::json!({ "name": name_h, "done": fait, "size": size }));
-    };
-    let hash = sha256_file_prog(p, Some(send_cancel), dire).await?;
     let id = FILE_SEQ.fetch_add(1, Ordering::SeqCst);
     let nstreams = STREAMS.load(Ordering::SeqCst).clamp(1, 8);
 
-    // Flux de CONTRÔLE : entête + accord du pair. Les octets passent par les flux de données.
+    // Flux de CONTRÔLE : entête, accord du pair, empreinte. Les octets passent par les flux de données.
     let (mut send, mut recv) = sauf_annulation(send_cancel, ouvrir_un_flux(&conn)).await?;
 
-    let mut head = Vec::with_capacity(1 + 8 + 2 + name.len() + 8 + 32 + 1);
+    let mut head = Vec::with_capacity(1 + 8 + 2 + name.len() + 8 + 1);
     head.push(KIND_FILE);
     head.extend_from_slice(&id.to_be_bytes());
     let nb = name.as_bytes();
     head.extend_from_slice(&(nb.len() as u16).to_be_bytes());
     head.extend_from_slice(nb);
     head.extend_from_slice(&size.to_be_bytes());
-    head.extend_from_slice(&hash);
     head.push(nstreams as u8);
     let accord = async {
         AsyncWriteExt::write_all(&mut send, &head).await.map_err(echec_d_envoi)?;
@@ -4543,6 +4683,8 @@ pub async fn send_file(
     }
 
     s.signaler("ghost-send-progress", serde_json::json!({ "name": name, "sent": 0u64, "size": size }));
+    // Le pair vérifiera le fichier réassemblé avec elle.
+    let empreinte = Empreinte::calculer(Arc::clone(&a_lire), size);
 
     // Découper le fichier en NSTREAMS tranches contiguës, une par flux parallèle.
     let part = size.div_ceil(nstreams);
@@ -4568,24 +4710,14 @@ pub async fn send_file(
         );
         tasks.push(tokio::spawn(task));
     }
-    // Attendre tous les flux ; la première erreur fait échouer l'envoi.
-    let mut first_err: Option<anyhow::Error> = None;
-    for t in tasks {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(anyhow::anyhow!("tâche d'envoi: {e}"));
-                }
-            }
+    // Tout est parti et le calcul dure encore (disque lent, réseau rapide) : sans ceci, la barre resterait à 100 % sans rien dire.
+    let avance = |lus| {
+        if sent.load(Ordering::SeqCst) == size && lus < size {
+            s.signaler("ghost-send-hashing", serde_json::json!({ "name": name, "done": lus, "size": size }));
         }
-    }
-    if let Some(e) = first_err {
+    };
+    let donnee = sauf_annulation(send_cancel, empreinte.donner(&mut send, avance));
+    if let Err(e) = tout_est_parti(tasks, donnee).await {
         send.reset(0u32.into());
         return Err(e);
     }
@@ -4717,15 +4849,29 @@ pub async fn send_chat(s: &dyn Signaler, slot: &Slot, masques: &Arc<Masques>, na
     Ok(Envoye { protection: masque::Protection::Tunnel, numero: None })
 }
 
-/// Session ouverte coffre fermé, au nom d'un ami déjà épinglé : elle n'a jamais prouvé son identité. Rend l'ami concerné.
+/// Session montée coffre fermé, au nom d'un ami déjà épinglé : elle n'a jamais prouvé son identité.
+async fn anonyme_d_un_ami(lien: &Lien, securite: &Securite) -> bool {
+    lien.mode() != Mode::Identifie && securite.statut_de(lien.remote_id().as_bytes()).await.is_some()
+}
+
+const FERMETURE_ANONYME: &[u8] = b"tunnel:retrogradation";
+
+/// Le coffre vient de s'ouvrir : ferme la session en cours si elle est de celles-là, et rend l'ami concerné. Celle qui se
+/// monte encore est relue par `run_conn`.
 pub(crate) async fn fermer_session_anonyme(slot: &Slot, securite: &Securite) -> Option<[u8; 32]> {
     let lien = current(slot).await?;
-    let pair = *lien.remote_id().as_bytes();
-    if lien.mode() == Mode::Identifie || securite.statut_de(&pair).await.is_none() {
+    if !anonyme_d_un_ami(&lien, securite).await {
         return None;
     }
-    lien.close(0u32.into(), b"tunnel:retrogradation");
-    Some(pair)
+    lien.close(0u32.into(), FERMETURE_ANONYME);
+    Some(*lien.remote_id().as_bytes())
+}
+
+/// Le dit à l'interface, sans accuser personne : la session s'était seulement ouverte avant le coffre. `quoi` : « session-anonyme »,
+/// que l'interface n'écrit qu'au Journal (l'ouverture du coffre a son propre avis), ou « session-tardive », qui s'affiche.
+pub(crate) fn dire_session_anonyme(s: &dyn Signaler, pair: &[u8; 32], quoi: &str) {
+    let texte = "La session avec {nom} avait été ouverte coffre fermé, sans vérifier son identité : elle est fermée. Reconnectez-vous.";
+    s.signaler("ghost-masque", serde_json::json!({ "peer": crate::tunnel::etat::code_de(pair), "quoi": quoi, "texte": texte }));
 }
 
 /// Envoie une image inline (octets) sur la connexion 1-à-1 ouverte.
@@ -4733,7 +4879,7 @@ pub async fn send_img(slot: &Slot, author: &str, name: &str, mime: &str, data: &
     let conn = current(slot).await.ok_or_else(|| anyhow::anyhow!("pas connecté"))?;
     let image = trame_image(KIND_IMG, &[author, name, mime], data)?;
     conn.noter_conversation();
-    ecrire_sur_un_flux(&conn, &image).await
+    ecrire_sur_un_flux(&conn, &image).await.map(drop)
 }
 
 /// Envoie un message « type + nom d'affichage » (demandes d'ami) sur la connexion ouverte.
@@ -6642,17 +6788,22 @@ mod tests {
         let p = d.join("f.bin");
         std::fs::write(&p, &data).unwrap();
         let mut dernier = 0u64;
-        let h = super::sha256_blocking(&p, None, |fait| {
+        let h = super::sha256_blocking(&p, None, None, |fait| {
             assert!(fait >= dernier, "la progression ne recule jamais");
             dernier = fait;
         })
         .unwrap();
         assert_eq!(h.as_slice(), Sha256::digest(&data).as_slice(), "même empreinte que sha2 d'un bloc");
         assert_eq!(dernier, data.len() as u64, "le dernier rapport couvre tout le fichier");
+        // Les premiers octets seulement, et ils doivent y être.
+        let debut = data.len() as u64 / 2 + 1;
+        assert_eq!(super::sha256_blocking(&p, Some(debut), None, |_| {}).unwrap().as_slice(), Sha256::digest(&data[..debut as usize]).as_slice());
+        let e = super::sha256_blocking(&p, Some(data.len() as u64 + 1), None, |_| {}).unwrap_err().to_string();
+        assert!(e.starts_with("lecture du fichier impossible"), "{e}");
         // Fichier vide : empreinte de la chaîne vide, pas d'erreur.
         let vide = d.join("vide.bin");
         std::fs::write(&vide, b"").unwrap();
-        assert_eq!(super::sha256_blocking(&vide, None, |_| {}).unwrap().as_slice(), Sha256::digest(b"").as_slice());
+        assert_eq!(super::sha256_blocking(&vide, None, None, |_| {}).unwrap().as_slice(), Sha256::digest(b"").as_slice());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -6665,11 +6816,11 @@ mod tests {
         std::fs::write(&p, vec![7u8; 20 * 1024 * 1024]).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let t = std::time::Instant::now();
-        let e = super::sha256_blocking(&p, Some(&stop), |_| {}).unwrap_err().to_string();
+        let e = super::sha256_blocking(&p, None, Some(&stop), |_| {}).unwrap_err().to_string();
         assert_eq!(e, "annulé");
         assert!(t.elapsed() < std::time::Duration::from_secs(5), "l'annulation ne doit pas attendre la fin du fichier");
         // Fichier introuvable : une erreur, pas un blocage ni une panique du lecteur.
-        let e = super::sha256_blocking(&d.join("absent"), None, |_| {}).unwrap_err().to_string();
+        let e = super::sha256_blocking(&d.join("absent"), None, None, |_| {}).unwrap_err().to_string();
         assert!(e.starts_with("lecture du fichier impossible : "), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -6701,6 +6852,11 @@ mod tests {
         let d = std::env::temp_dir().join(format!("gl-p7-{nom}-{}", u64::from_le_bytes(n)));
         std::fs::create_dir_all(&d).unwrap();
         (crate::tunnel::etat::Securite::avec_params(d.clone(), crate::crypto::coffre::ParamsArgon::LEGER), d)
+    }
+
+    /// Aucun coffre : ni pair épinglé, ni réglage.
+    fn sans_coffre() -> Arc<crate::tunnel::etat::Securite> {
+        Arc::new(crate::tunnel::etat::Securite::avec_params(std::env::temp_dir().join("gl-sans-coffre-absent"), crate::crypto::coffre::ParamsArgon::LEGER))
     }
 
     fn phrase() -> zeroize::Zeroizing<Vec<u8>> {
@@ -8215,7 +8371,7 @@ mod tests {
     async fn offrir(s: &Arc<Collecteur>, settings: &super::Settings, lien: &crate::tunnel::Lien, pair: &'static str) -> (tokio::task::JoinHandle<anyhow::Result<()>>, tokio::io::DuplexStream) {
         use tokio::io::AsyncWriteExt;
         let (mut chez_lui, chez_nous) = tokio::io::duplex(1024);
-        let entete = [&7u64.to_be_bytes()[..], &[0, 5], b"a.txt", &3u64.to_be_bytes(), &[0; 32], &[4]].concat();
+        let entete = [&7u64.to_be_bytes()[..], &[0, 5], b"a.txt", &3u64.to_be_bytes(), &[4]].concat();
         chez_lui.write_all(&entete).await.unwrap();
         let (s, settings, lien) = (s.clone(), settings.clone(), lien.clone());
         let tache = tokio::spawn(async move {
@@ -8329,10 +8485,9 @@ mod tests {
     /// Un flux de fichier de groupe entre deux vrais points d'accès, lu par le vrai `recv_gfile` : le contrôle vu par
     /// l'expéditeur, la tâche du destinataire, et les transferts en cours chez lui. L'offre est « a.txt », « abc ».
     async fn offrir_par_quic(s: &Arc<Collecteur>, settings: &super::Settings, chez_lui: &crate::tunnel::Lien, chez_nous: &crate::tunnel::Lien) -> (crate::tunnel::lien::Envoi, crate::tunnel::lien::Reception, tokio::task::JoinHandle<anyhow::Result<()>>, super::Inbounds) {
-        use sha2::Digest;
         use tokio::io::AsyncWriteExt;
         let (mut envoi, retour) = chez_lui.open_bi().await.unwrap();
-        let entete = [&7u64.to_be_bytes()[..], &[0, 5], b"a.txt", &3u64.to_be_bytes(), &sha2::Sha256::digest(b"abc"), &[4]].concat();
+        let entete = [&7u64.to_be_bytes()[..], &[0, 5], b"a.txt", &3u64.to_be_bytes(), &[4]].concat();
         envoi.write_all(&entete).await.unwrap();
         envoi.flush().await.unwrap();
         let (mut w, mut r) = chez_nous.accept_bi().await.unwrap();
@@ -8397,6 +8552,7 @@ mod tests {
     /// Un expéditeur qui a FINI ferme aussi son flux de contrôle, et ses derniers octets peuvent arriver après.
     #[tokio::test]
     async fn un_expediteur_qui_a_fini_n_a_pas_renonce() {
+        use sha2::Digest;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (a, b) = (ep_local().await, ep_local().await);
         let (chez_lui, chez_nous) = relier(&a, &b).await;
@@ -8407,6 +8563,7 @@ mod tests {
         let id = evenements(&s, 1).await[0].1["id"].as_u64().unwrap();
         super::respond_gfile(&settings, id, true);
         assert_eq!(retour.read_u8().await.unwrap(), 1);
+        donner_l_empreinte(&mut envoi, sha2::Sha256::digest(b"abc").into()).await;
         envoi.shutdown().await.unwrap();
         evenements(&s, 2).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -8502,7 +8659,7 @@ mod tests {
     }
 
     /// Liaison coupée en pleine réception : l'expéditeur n'a pas renoncé, et ses derniers octets peuvent encore être en route
-    /// vers le disque. S'ils y arrivent, le fichier est gardé.
+    /// vers le disque. S'ils y arrivent, et que son empreinte était là, le fichier est gardé.
     #[tokio::test]
     async fn une_liaison_coupee_laisse_arriver_les_derniers_octets() {
         let (a, b) = (ep_local().await, ep_local().await);
@@ -8514,6 +8671,8 @@ mod tests {
         let (_w, mut r) = chez_nous.accept_bi().await.unwrap();
         tokio::io::AsyncReadExt::read_u8(&mut r).await.unwrap();
         let inb = super::Inbound::neuf(Some(tokio::fs::File::create(d.0.join("x")).await.unwrap()), 9);
+        donner_l_empreinte(&mut envoi, [7; 32]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         chez_lui.close(0u32.into(), b"bye");
         chez_nous.closed().await;
         let (annulee, tours) = (std::sync::atomic::AtomicBool::new(false), std::cell::Cell::new(0));
@@ -8521,7 +8680,7 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(600), attente.as_mut()).await.is_err(), "coupure prise pour un renoncement");
         assert!(tours.get() >= 3, "progression figée : {} tours", tours.get());
         inb.received.store(9, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(attente.await, Ok(()));
+        assert_eq!(attente.await, Ok([7; 32]));
         a.close().await;
         b.close().await;
     }
@@ -8585,15 +8744,18 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         envoi.shutdown().await.expect("un envoi entier passe pour refusé");
         tokio::time::timeout(delai, reception).await.expect("la réception attend toujours").unwrap();
-        controle.reset(0u32.into());
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        // Le renoncement est déjà là quand l'attente commence, et le dernier octet compté un instant après.
-        let jamais = std::sync::atomic::AtomicBool::new(false);
+        // L'empreinte est lue depuis longtemps quand le dernier octet est compté, un instant avant le renoncement.
+        donner_l_empreinte(&mut controle, [7; 32]).await;
+        let (jamais, mut tours) = (std::sync::atomic::AtomicBool::new(false), 0);
         inb.received.store(8, std::sync::atomic::Ordering::SeqCst);
         let attente = super::attendre_les_octets(&inb, &chez_nous, &mut r, &jamais, |_| {
-            inb.received.store(9, std::sync::atomic::Ordering::SeqCst);
+            tours += 1;
+            if tours == 10 {
+                inb.received.store(9, std::sync::atomic::Ordering::SeqCst);
+                controle.reset(0u32.into());
+            }
         });
-        assert_eq!(tokio::time::timeout(delai, attente).await, Ok(Ok(())), "un fichier entier est jeté");
+        assert_eq!(tokio::time::timeout(delai, attente).await, Ok(Ok([7; 32])), "un fichier entier est jeté");
         a.close().await;
         b.close().await;
     }
@@ -8689,7 +8851,6 @@ mod tests {
     /// l'octet unique aux quatre flux, et l'expéditeur le sait.
     #[tokio::test]
     async fn un_fichier_de_groupe_arrive_entier() {
-        use sha2::Digest;
         use tokio::io::AsyncReadExt;
         let (a, b) = (ep_local().await, ep_local().await);
         let (chez_lui, chez_nous) = relier(&a, &b).await;
@@ -8716,7 +8877,8 @@ mod tests {
             let octets: Vec<u8> = (0..taille).map(|i| (i % 251) as u8).collect();
             let (original, nom) = (d.0.join("original"), format!("recu-{taille}.bin"));
             std::fs::write(&original, &octets).unwrap();
-            let envoi = super::send_one_gfile(&chez_lui, &original, &nom, taille as u64, sha2::Sha256::digest(&octets).into());
+            let fichier = a_envoyer(&original, &nom, taille);
+            let envoi = super::send_one_gfile(&chez_lui, &fichier);
             let accord = async {
                 let offre = evenements(&s, 3 * tour + 1).await[3 * tour].clone();
                 assert_eq!(offre.0, "ghost-grecv-offer");
@@ -8736,7 +8898,8 @@ mod tests {
         // Fichier raccourci pendant l'envoi : l'expéditeur renonce, et son contact l'apprend tout de suite au lieu d'attendre cinq minutes.
         let (court, vus) = (d.0.join("court"), s.0.lock().unwrap().len());
         std::fs::write(&court, b"court").unwrap();
-        let envoi = super::send_one_gfile(&chez_lui, &court, "court.bin", 3 * super::CHUNK as u64, [0; 32]);
+        let fichier = a_envoyer(&court, "court.bin", 3 * super::CHUNK);
+        let envoi = super::send_one_gfile(&chez_lui, &fichier);
         let accord = async { super::respond_gfile(&settings, evenements(&s, vus + 1).await[vus].1["id"].as_u64().unwrap(), true) };
         let (envoye, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(envoi, accord) }).await.expect("bloqué");
         assert!(envoye.is_err());
@@ -8832,13 +8995,11 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (a, b) = (ep_local().await, ep_local().await);
         let (chez_lui, chez_nous) = relier(&a, &b).await;
-        let (_envoi, _retour) = {
-            let (mut e, r) = chez_lui.open_bi().await.unwrap();
-            e.write_all(&[1]).await.unwrap();
-            (e, r)
-        };
+        let (mut envoi, _retour) = chez_lui.open_bi().await.unwrap();
+        envoi.write_all(&[1]).await.unwrap();
         let (_w, mut controle) = chez_nous.accept_bi().await.unwrap();
         tokio::io::AsyncReadExt::read_u8(&mut controle).await.unwrap();
+        donner_l_empreinte(&mut envoi, [7; 32]).await;
         let d = crate::dossier_de_test::DossierDeTest::neuf("gl-change-plus");
         let fichier = d.0.join("x");
         let (en_cours, inb) = transfert_en_cours(&fichier, 4).await;
@@ -8851,7 +9012,7 @@ mod tests {
         super::recevoir_tranche(&mut &tranche(0, 4, b"sain")[..], &en_cours).await;
         let annulee = std::sync::atomic::AtomicBool::new(false);
         let attente = super::attendre_les_octets(&inb, &chez_nous, &mut controle, &annulee, |_| {});
-        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), attente).await, Ok(Ok(())));
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), attente).await, Ok(Ok([7; 32])));
         assert_eq!(std::fs::read(&fichier).unwrap(), b"sain");
         // Ce flux ne garde pas non plus le fichier ouvert, ce qu'il ferait jusqu'à ses derniers octets, plus bas : une autre
         // application peut le prendre pour elle seule.
@@ -9371,8 +9532,36 @@ mod tests {
         vers_c.close(0u32.into(), b"fin");
         tokio::time::timeout(std::time::Duration::from_secs(10), chez_c.closed()).await.unwrap();
         let remise = super::diffuser(&mesh, &[idb.clone(), idc.clone()], M::Appel { gid: "g1".to_string() }.trame().unwrap(), false).await.expect("remis à b : ce n'est pas un échec");
-        assert_eq!((remise.atteints, remise.manques), (1, vec![idc]));
+        assert_eq!((remise.atteints, remise.pertes), (1, super::Pertes { manques: vec![idc], incertains: vec![] }));
         assert_eq!(evenements(&recu_b, 1).await, [("ghost-gcall".to_string(), serde_json::json!({ "group": "g1", "from": ida }))]);
+        for e in [a, b, c] {
+            e.close().await;
+        }
+    }
+
+    /// Parti chez un membre dont la liaison tombe avant qu'il ait lu : sa bulle le dira. Une trame de service n'attend pas.
+    #[tokio::test]
+    async fn un_message_de_groupe_perdu_en_route_se_sait() {
+        let (a, b, c) = (ep_local().await, ep_local().await, ep_local().await);
+        let (ida, idb, idc) = (a.id().to_string(), b.id().to_string(), c.id().to_string());
+        let ((vers_b, chez_b), (vers_c, chez_c)) = (relier(&a, &b).await, relier(&a, &c).await);
+        let mesh = super::Mesh::default();
+        assert!(super::mesh_admit(&mesh, &idb, &vers_b, true, &ida).is_some());
+        assert!(super::mesh_admit(&mesh, &idc, &vers_c, true, &ida).is_some());
+        let (_accueil, membres) = (accueillir_les_cellules(&chez_b, None), [idb, idc.clone()]);
+        let appel = super::MessageGroupe::Appel { gid: "g1".into() }.trame().unwrap();
+        let service = super::diffuser(&mesh, &membres, appel, false);
+        let service = tokio::time::timeout(std::time::Duration::from_secs(5), service).await.expect("attend une lecture").unwrap();
+        assert_eq!((service.atteints, service.pertes), (2, super::Pertes::default()));
+        let texte = super::MessageGroupe::Chat { gid: "g1".into(), auteur: "Ana".into(), texte: "salut".into() }.trame().unwrap();
+        let coupure = async {
+            let _tenu = chez_c.connexion().accept_bi().await.unwrap(); // arrivé sur son PC, jamais lu
+            pause(1500).await;
+            chez_c.close(0u32.into(), b"fin");
+        };
+        let (remise, ()) = tokio::join!(super::diffuser(&mesh, &membres, texte, true), coupure);
+        let remise = remise.expect("b l'a lu : ce n'est pas un échec");
+        assert_eq!((remise.atteints, remise.pertes), (2, super::Pertes { manques: vec![], incertains: vec![idc] }));
         for e in [a, b, c] {
             e.close().await;
         }
@@ -9396,7 +9585,7 @@ mod tests {
         let image = super::trame_image(super::GKIND_GIMG, &["g1", "Ana", "x.png", "image/png"], &[1, 2, 3]).unwrap();
         super::appliquer_amis(&r, vec![idb.clone(), idc.clone()]);
         let envoyer = async |membres: &[String]| {
-            let issues = [super::diffuser_texte(&mesh, &r, &s, membres, texte()).await, super::diffuser_image(&mesh, &r, &s, membres, &image).await];
+            let issues = [super::diffuser_texte(&mesh, &r, &s, membres, texte()).await, super::diffuser_image(&mesh, &r, &s, membres, image.clone()).await];
             issues.map(|i| i.map_err(|e| e.to_string()))
         };
         let _accueils = [accueillir_les_cellules(&chez_b, None), accueillir_les_cellules(&chez_c, None)];
@@ -9404,10 +9593,10 @@ mod tests {
         let personne = Err("personne d'autre n'est relié à toi".to_string());
         assert_eq!(envoyer(&["absent".to_string()]).await, [personne.clone(), personne], "personne de relié");
         let membres = [idb.clone(), idc.clone()];
-        assert_eq!(envoyer(&membres).await, [Ok(vec![]), Ok(vec![])]);
+        assert_eq!(envoyer(&membres).await, [Ok(super::Pertes::default()), Ok(super::Pertes::default())]);
         vers_c.close(0u32.into(), b"fin");
         tokio::time::timeout(std::time::Duration::from_secs(10), chez_c.closed()).await.unwrap();
-        let c_manque = Ok(vec![idc.clone()]);
+        let c_manque = Ok(super::Pertes { manques: vec![idc.clone()], incertains: vec![] });
         assert_eq!(envoyer(&membres).await, [c_manque.clone(), c_manque], "b les a reçus, c non");
         vers_b.close(0u32.into(), b"fin");
         tokio::time::timeout(std::time::Duration::from_secs(10), chez_b.closed()).await.unwrap();
@@ -9801,8 +9990,8 @@ mod tests {
         std::fs::create_dir(&recus).unwrap();
         super::poser_dossier_en_memoire(&chez_b, Some(recus.clone()));
         let s = Sessions { d, dossier, recus, slot_a: Default::default(), chez_b, annule_a: Arc::default(), annule_b: Arc::default() };
-        tokio::spawn(super::run_conn(s.d.col_a.clone(), s.slot_a.clone(), Arc::default(), Default::default(), s.d.la.clone(), false, s.d.ca.m()));
-        tokio::spawn(super::run_conn(s.d.col_b.clone(), Default::default(), s.annule_b.clone(), s.chez_b.clone(), s.d.lb.clone(), false, s.d.cb.m()));
+        tokio::spawn(super::run_conn(s.d.col_a.clone(), s.slot_a.clone(), Arc::default(), Default::default(), s.d.la.clone(), false, s.d.ca.m(), sans_coffre(), None));
+        tokio::spawn(super::run_conn(s.d.col_b.clone(), Default::default(), s.annule_b.clone(), s.chez_b.clone(), s.d.lb.clone(), false, s.d.cb.m(), sans_coffre(), None));
         // La vraie poignée de main : B répond, donc sa boucle tourne ; `send_file` passe par la session de A.
         super::poignee_de_main(&s.d.la).await.unwrap();
         assert!(attendre(&s.d.col_a, |e| e.0 == "ghost-connected").await);
@@ -9840,9 +10029,10 @@ mod tests {
         async fn offrir_et_accepter(&self, taille: u64, empreinte: [u8; 32]) -> (super::Envoi, super::Reception) {
             use tokio::io::AsyncReadExt;
             let deja = self.vus("ghost-recv-offer");
-            let (w, mut r) = offrir_a_la_main(&self.d.la, super::KIND_FILE, taille, empreinte).await;
+            let (mut w, mut r) = offrir_a_la_main(&self.d.la, super::KIND_FILE, taille).await;
             super::respond_file(&self.chez_b, self.suivant("ghost-recv-offer", deja).await["id"].as_u64().unwrap(), true);
             assert_eq!(r.read_u8().await.unwrap(), 1, "accord");
+            donner_l_empreinte(&mut w, empreinte).await;
             (w, r)
         }
         fn ranges(&self) -> Vec<String> {
@@ -9852,11 +10042,11 @@ mod tests {
         }
     }
 
-    /// Offre « a.txt », sous le numéro 7 : `taille` octets de cette empreinte. Rend le flux qui porte l'offre.
-    async fn offrir_a_la_main(lien: &crate::tunnel::Lien, genre: u8, taille: u64, empreinte: [u8; 32]) -> (super::Envoi, super::Reception) {
+    /// Offre « a.txt », sous le numéro 7 : `taille` octets. Rend le flux qui porte l'offre.
+    async fn offrir_a_la_main(lien: &crate::tunnel::Lien, genre: u8, taille: u64) -> (super::Envoi, super::Reception) {
         use tokio::io::AsyncWriteExt;
         let (mut w, r) = lien.open_bi().await.unwrap();
-        w.write_all(&[&[genre][..], &7u64.to_be_bytes(), &[0, 5], b"a.txt", &taille.to_be_bytes(), &empreinte, &[4]].concat()).await.unwrap();
+        w.write_all(&[&[genre][..], &7u64.to_be_bytes(), &[0, 5], b"a.txt", &taille.to_be_bytes(), &[4]].concat()).await.unwrap();
         (w, r)
     }
 
@@ -9873,6 +10063,17 @@ mod tests {
         let mut noms: Vec<_> = c.0.lock().unwrap().iter().filter(|e| e.1["name"] == fichier).map(|e| e.0.clone()).collect();
         noms.dedup();
         noms
+    }
+
+    /// Ce que l'expéditeur écrit après l'accord, sur le flux de son offre.
+    async fn donner_l_empreinte(w: &mut super::Envoi, empreinte: [u8; 32]) {
+        use tokio::io::AsyncWriteExt;
+        w.write_all(&[&[0, 0, 1][..], &empreinte].concat()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    fn a_envoyer(chemin: &std::path::Path, nom: &str, taille: usize) -> super::FichierDeGroupe {
+        super::FichierDeGroupe { a_lire: Arc::new(super::ALire::Original(chemin.into())), nom: nom.into(), taille: taille as u64, empreinte: Default::default() }
     }
 
     /// Un fichier accepté arrive entier, de zéro octet aux quatre flux, et chacun des deux le suit d'un bout à l'autre. Refusé, rien
@@ -9895,9 +10096,7 @@ mod tests {
             assert_eq!(nommes(&s.d.col_b, "ghost-recv-offer").pop().unwrap()["size"], taille, "l'accord doit dire la taille");
             assert_eq!(nommes(&s.d.col_b, "ghost-recv-verifying").pop().unwrap()["done"], taille, "relu en entier");
             assert!(s.chez_b.was_received(&recu), "{taille} octets : son aperçu serait refusé");
-            let empreinte = nommes(&s.d.col_a, "ghost-send-hashing").pop().unwrap();
-            assert_eq!((&empreinte["done"], &empreinte["size"]), (&taille.into(), &taille.into()), "calcul de l'empreinte");
-            assert_eq!(suite(&s.d.col_a, &nom), ["ghost-send-hashing", "ghost-send-await", "ghost-send-progress", "ghost-send-verifying"]);
+            assert_eq!(suite(&s.d.col_a, &nom), ["ghost-send-await", "ghost-send-progress", "ghost-send-verifying"]);
             assert_eq!(suite(&s.d.col_b, &nom), ["ghost-recv-offer", "ghost-recv-start", "ghost-recv-progress", "ghost-recv-verifying", "ghost-recv-done"]);
         }
         assert!(s.d.la.conversation_notee() && s.d.lb.conversation_notee(), "la couverture démarre des deux côtés");
@@ -9939,7 +10138,7 @@ mod tests {
         assert!(s.ranges().is_empty(), "un morceau est resté : {:?}", s.ranges());
         assert!(!r.read_u16().await.is_ok_and(|o| o == u16::from_be_bytes(*b"ok")), "annulé, et l'expéditeur le croit reçu");
         // Une offre que personne n'a acceptée ne lève pas cette annulation.
-        let (w, _r) = offrir_a_la_main(&s.d.la, super::KIND_FILE, 6, [0; 32]).await;
+        let (w, _r) = offrir_a_la_main(&s.d.la, super::KIND_FILE, 6).await;
         s.suivant("ghost-recv-offer", 2).await;
         assert!(s.annule_b.load(SeqCst), "l'annulation a été levée par le pair");
         drop(w);
@@ -9949,7 +10148,8 @@ mod tests {
     }
 
     /// Ce qui n'est pas le fichier proposé n'est ni gardé ni annoncé reçu, et les deux l'apprennent sans attendre : contenu différent,
-    /// fichier raccourci ou modifié chez l'expéditeur pendant l'attente. Une place insuffisante est dite avant toute question.
+    /// fichier raccourci chez l'expéditeur pendant l'attente. Modifié d'ici l'accord, il part tel qu'il est alors : son empreinte n'est
+    /// lue qu'à ce moment. Une place insuffisante est dite avant toute question.
     #[tokio::test]
     async fn a_deux_un_fichier_qui_n_est_pas_le_bon_n_est_pas_garde() {
         use tokio::io::AsyncReadExt;
@@ -9967,15 +10167,144 @@ mod tests {
 
         let change = s.dossier.0.join("change.bin");
         std::fs::write(&change, b"avant").unwrap();
-        let rejet = s.envoyer(&change, || std::fs::write(&change, b"apres").unwrap(), true).await.unwrap_err();
-        assert!(rejet.to_string().starts_with("le pair a rejeté le fichier"), "{rejet}");
-        assert_eq!(s.suivant("ghost-recv-corrupt", 1).await, serde_json::json!({ "name": "change.bin" }));
+        s.envoyer(&change, || std::fs::write(&change, b"apres").unwrap(), true).await.unwrap();
+        assert_eq!(std::fs::read(s.recus.join("change.bin")).unwrap(), b"apres");
+        std::fs::remove_file(s.recus.join("change.bin")).unwrap();
 
-        let (_w, mut r) = offrir_a_la_main(&s.d.la, super::KIND_FILE, 1 << 60, [0; 32]).await;
+        // Allongé d'ici l'accord (un journal, un téléchargement en cours) : ce qui était proposé arrive, entier et vérifié.
+        let grandit = s.dossier.0.join("suivi.log");
+        std::fs::write(&grandit, b"offert").unwrap();
+        s.envoyer(&grandit, || std::fs::write(&grandit, b"offert, puis la suite").unwrap(), true).await.unwrap();
+        assert_eq!(std::fs::read(s.recus.join("suivi.log")).unwrap(), b"offert");
+        std::fs::remove_file(s.recus.join("suivi.log")).unwrap();
+
+        // Gardé par un autre programme : dit tout de suite, sans déranger le destinataire.
+        let tenu = s.dossier.0.join("tenu.bin");
+        std::fs::write(&tenu, b"pris").unwrap();
+        let _autre = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&tenu).unwrap();
+        let offres = nommes(&s.d.col_b, "ghost-recv-offer").len();
+        let envoi = super::send_file(s.d.col_a.clone(), &s.slot_a, &s.annule_a, tenu.to_str().unwrap());
+        let e = tokio::time::timeout(std::time::Duration::from_secs(10), envoi).await.expect("il attend l'accord").unwrap_err().to_string();
+        assert!(e.starts_with("lecture du fichier impossible"), "{e}");
+        assert_eq!(nommes(&s.d.col_b, "ghost-recv-offer").len(), offres, "proposé sans pouvoir être lu");
+
+        let (_w, mut r) = offrir_a_la_main(&s.d.la, super::KIND_FILE, 1 << 60).await;
         assert_eq!(r.read_u8().await.unwrap(), 2, "place insuffisante");
         assert_eq!(s.suivant("ghost-recv-nospace", 0).await["size"], 1u64 << 60);
-        assert!(s.ranges().is_empty() && s.vus("ghost-recv-done") == 0, "{:?}", s.ranges());
+        assert!(s.ranges().is_empty() && s.vus("ghost-recv-done") == 2, "{:?}", s.ranges());
         s.d.fermer().await;
+    }
+
+    /// Tous les octets sont là, l'empreinte non : rien n'est encore annoncé reçu. Si l'expéditeur renonce alors, ou écrit autre chose,
+    /// le fichier n'est pas gardé.
+    #[tokio::test]
+    async fn sans_son_empreinte_un_fichier_entier_n_est_pas_encore_recu() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let s = sessions("gl-sans-empreinte").await;
+        for (deja, suite) in [(0, None), (1, Some(7u8))] {
+            let (mut w, mut r) = offrir_a_la_main(&s.d.la, super::KIND_FILE, 3).await;
+            super::respond_file(&s.chez_b, s.suivant("ghost-recv-offer", deja).await["id"].as_u64().unwrap(), true);
+            assert_eq!(r.read_u8().await.unwrap(), 1, "accord");
+            verser(&s.d.la, super::KIND_FDATA, 0, b"abc").await;
+            assert!(attendre(&s.d.col_b, |e| e.0 == "ghost-recv-progress" && e.1["received"] == 3).await, "sa barre n'avance pas");
+            w.write_all(&[0]).await.unwrap(); // un signe de vie n'est pas une empreinte
+            pause(300).await;
+            assert_eq!((s.ranges(), s.vus("ghost-recv-verifying")), (vec!["a.txt.incomplet".to_string()], 0));
+            match suite {
+                Some(octet) => w.write_all(&[octet]).await.unwrap(),
+                None => w.reset(0u32.into()),
+            }
+            assert_eq!(s.suivant("ghost-recv-cancel", deja).await, serde_json::json!({ "name": "a.txt", "raison": "expediteur" }));
+            assert!(s.ranges().is_empty(), "un morceau est resté : {:?}", s.ranges());
+        }
+        s.d.fermer().await;
+    }
+
+    /// Le calcul échoue, le destinataire renonce ou la liaison tombe pendant qu'il dure : chaque côté l'apprend tout de suite. Avant,
+    /// les octets d'un envoi déjà perdu partaient jusqu'au dernier.
+    #[tokio::test]
+    async fn un_envoi_perdu_pendant_le_calcul_s_arrete_aussitot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, b) = (ep_local().await, ep_local().await);
+        let (la, lb) = relier(&a, &b).await;
+        let essai = async |cas: &str| {
+            let (dire, etat) = tokio::sync::watch::channel((0u64, None));
+            let calcul = super::Empreinte { etat, _arret: Arc::new(super::ArretSiLachee(Default::default())) };
+            let (mut w, _r) = la.open_bi().await.unwrap();
+            w.write_all(b"offre").await.unwrap();
+            w.flush().await.unwrap();
+            let (_retour, mut r) = lb.accept_bi().await.unwrap();
+            r.read_exact(&mut [0; 5]).await.unwrap();
+            let envoi = calcul.donner(&mut w, |_| {});
+            let autre = async {
+                match cas {
+                    "illisible" => {
+                        dire.send_modify(|e| e.1 = Some(Err("lecture du fichier impossible".to_string())));
+                        assert!(r.read_u8().await.is_err());
+                    }
+                    "renonce" => drop(r),
+                    _ => lb.close(0u32.into(), b"fin"),
+                }
+            };
+            let les_deux = async { tokio::join!(envoi, autre).0 };
+            tokio::time::timeout(std::time::Duration::from_secs(5), les_deux).await.expect("l'un des deux attend la fin du calcul").unwrap_err().to_string()
+        };
+        assert_eq!(essai("illisible").await, "lecture du fichier impossible");
+        assert_eq!(essai("renonce").await, "le pair a arrêté la réception");
+        assert_eq!(essai("coupe").await, "la connexion s'est coupée");
+        // L'échec du calcul passe avant celui des tranches, que le destinataire arrête à cause de lui.
+        let tranche = tokio::spawn(async {
+            pause(200).await;
+            Err(anyhow::anyhow!("le pair a arrêté la réception"))
+        });
+        let e = super::tout_est_parti(vec![tranche], async { Err(anyhow::anyhow!("lecture du fichier impossible")) }).await.unwrap_err();
+        assert_eq!(e.to_string(), "lecture du fichier impossible");
+        for e in [a, b] {
+            e.close().await;
+        }
+    }
+
+    /// Un calcul qui dure donne signe de vie, mais seulement tant qu'il avance ; il s'arrête quand plus personne ne l'attend.
+    #[tokio::test(start_paused = true)]
+    async fn l_empreinte_d_un_gros_fichier_donne_signe_de_vie() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (dire, etat) = tokio::sync::watch::channel((0u64, None));
+        let arret = Arc::new(AtomicBool::new(false));
+        let calcul = super::Empreinte { etat, _arret: Arc::new(super::ArretSiLachee(arret.clone())) };
+        let autre = calcul.clone();
+        let (mut ici, mut la) = tokio::io::duplex(256);
+        let annonce = tokio::spawn(async move {
+            let mut lus = vec![];
+            let issue = calcul.annoncer(&mut ici, |n| lus.push(n)).await;
+            (issue, lus)
+        });
+        let avancer = |secondes, lus| {
+            let dire = &dire;
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secondes)).await;
+                dire.send_modify(|e| e.0 = lus);
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        avancer(5, 10).await; // trop tôt
+        avancer(20, 20).await; // premier signe
+        avancer(600, 20).await; // bloqué : aucun
+        avancer(1, 30).await; // il repart : deuxième
+        dire.send_modify(|e| e.1 = Some(Ok([7; 32])));
+        let (issue, lus) = annonce.await.unwrap();
+        issue.unwrap();
+        assert_eq!(lus, [10, 20, 30]);
+        let mut ecrit = vec![];
+        tokio::io::AsyncReadExt::read_to_end(&mut la, &mut ecrit).await.unwrap();
+        assert_eq!(ecrit, [&[0, 0, 1][..], &[7; 32]].concat());
+        assert!(!arret.load(SeqCst), "un autre membre l'attend encore");
+        drop(autre);
+        assert!(arret.load(SeqCst));
+        // Fichier illisible : dit, et rien n'est annoncé.
+        let absent = Arc::new(super::ALire::Original("C:/gl-absent/x".into()));
+        let mut rien = vec![];
+        let e = super::Empreinte::calculer(absent, 1).annoncer(&mut rien, |_| {}).await.unwrap_err();
+        assert!(e.to_string().starts_with("lecture du fichier impossible") && rien.is_empty(), "{e}");
     }
 
     /// Un autre programme tient le fichier reçu, à deux comme au groupe. Entier et tenu pour de bon, il garde son nom provisoire :
@@ -10003,8 +10332,10 @@ mod tests {
         tokio::spawn(super::run_mesh_conn(s.d.col_b.clone(), mesh, settings.clone(), Default::default(), "ami".into(), chez_nous, 0));
         let empreinte = sha2::Sha256::digest(if entier { b"abc" } else { b"xyz" }).into();
         let (_w, mut r) = s.offrir_et_accepter(3, empreinte).await;
-        let (_wg, _rg) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3, empreinte).await;
+        let (mut wg, mut rg) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3).await;
         super::respond_gfile(&settings, s.suivant("ghost-grecv-offer", 0).await["id"].as_u64().unwrap(), true);
+        assert_eq!(rg.read_u8().await.unwrap(), 1, "accord");
+        donner_l_empreinte(&mut wg, empreinte).await;
         s.suivant("ghost-recv-start", 0).await;
         s.suivant("ghost-grecv-start", 0).await;
         // Lisible et modifiable par les autres, mais ni renommable ni supprimable.
@@ -10097,7 +10428,7 @@ mod tests {
         let (a, b) = (ep_local().await, ep_local().await);
         let (chez_lui, chez_nous) = relier(&a, &b).await;
         tokio::spawn(super::run_mesh_conn(s.d.col_b.clone(), Default::default(), s.chez_b.clone(), Default::default(), "ami".into(), chez_nous, 0));
-        let (_w, _r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3, [0; 32]).await;
+        let (_w, _r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3).await;
         super::respond_gfile(&s.chez_b, s.suivant("ghost-grecv-offer", 0).await["id"].as_u64().unwrap(), true);
         for (deja, nom, de) in [(0, "b.bin", serde_json::Value::Null), (1, "a.txt", "ami".into())] {
             let dit = s.suivant("ghost-recv-failed", deja).await;
@@ -10121,15 +10452,17 @@ mod tests {
         super::poser_dossier_en_memoire(&settings, Some(d.0.clone()));
         tokio::spawn(super::run_mesh_conn(s.clone(), Default::default(), settings.clone(), Default::default(), "ami".into(), chez_nous.clone(), 0));
         assert!(!chez_nous.conversation_notee(), "personne n'a encore rien échangé");
-        let (_w, mut r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 1 << 60, [0; 32]).await;
+        let (_w, mut r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 1 << 60).await;
         assert_eq!(r.read_u8().await.unwrap(), 0, "place insuffisante");
         assert!(attendre(&s, |e| e.0 == "ghost-recv-nospace" && e.1["size"] == 1u64 << 60 && e.1["from"] == "ami").await);
         assert!(nommes(&s, "ghost-grecv-offer").is_empty(), "une question pour rien");
-        let (_w, _r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3, [0; 32]).await;
+        let (mut w, mut r) = offrir_a_la_main(&chez_lui, super::GKIND_GFILE, 3).await;
         assert!(attendre(&s, |e| e.0 == "ghost-grecv-offer" && e.1["size"] == 3).await, "l'accord doit dire la taille");
         assert!(chez_nous.conversation_notee(), "la couverture démarre avec l'offre");
         super::respond_gfile(&settings, nommes(&s, "ghost-grecv-offer")[0]["id"].as_u64().unwrap(), true);
+        assert_eq!(r.read_u8().await.unwrap(), 1, "accord");
         verser(&chez_lui, super::GKIND_GFDATA, 0, b"abc").await;
+        donner_l_empreinte(&mut w, [0; 32]).await;
         assert!(attendre(&s, |e| e.0 == "ghost-grecv-corrupt" || e.0 == "ghost-grecv-done").await);
         assert_eq!(nommes(&s, "ghost-grecv-corrupt"), [serde_json::json!({ "name": "a.txt", "from": "ami", "raison": "corrompu" })]);
         assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 0, "un morceau est resté");
@@ -10153,6 +10486,7 @@ mod tests {
     /// octets se mélangeraient chez le pair.
     #[tokio::test]
     async fn un_envoi_se_partage_entre_les_flux_du_reglage() {
+        use sha2::Digest;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let d = crate::dossier_de_test::DossierDeTest::neuf("gl-flux");
         let fichier = d.0.join("x.bin");
@@ -10164,9 +10498,10 @@ mod tests {
         super::set_streams(3); // ni un seul, ni le réglage d'usine
         for groupe in [false, false, true, true] {
             let (offre, tranche) = if groupe { (super::GKIND_GFILE, super::GKIND_GFDATA) } else { (super::KIND_FILE, super::KIND_FDATA) };
+            let propose = a_envoyer(&fichier, "x.bin", 1000);
             let envoi = async {
                 if groupe {
-                    super::send_one_gfile(&chez_lui, &fichier, "x.bin", 1000, [0; 32]).await
+                    super::send_one_gfile(&chez_lui, &propose).await
                 } else {
                     super::send_file(Arc::new(Collecteur::default()), &slot, &Arc::default(), fichier.to_str().unwrap()).await.map(|_| ())
                 }
@@ -10187,6 +10522,7 @@ mod tests {
                 }
                 tranches.sort_unstable();
                 assert_eq!(tranches, [(0, 334), (334, 334), (668, 332)]);
+                assert_eq!(super::lire_empreinte(&mut r, &Default::default()).await.unwrap(), sha2::Sha256::digest(&octets)[..]);
                 if !groupe {
                     w.write_all(b"ok").await.unwrap(); // au groupe, personne n'attend cette réponse
                     w.shutdown().await.unwrap();
@@ -10314,8 +10650,7 @@ mod tests {
             let (slot, ui, annule) = (slot_de(&chez_lui), Arc::new(Collecteur::default()), Arc::new(AtomicBool::new(false)));
             let envoi = super::send_file(ui.clone(), &slot, &annule, fichier.to_str().unwrap());
             let clic = async {
-                assert!(attendre(&ui, |e| e.0 == "ghost-send-hashing").await);
-                pause(300).await; // l'empreinte est faite : il ne reste que l'offre
+                pause(1000).await; // l'offre est prête et ne peut pas partir
                 annule.store(true, SeqCst);
             };
             let issue = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(envoi, clic).0 }).await;
@@ -10393,13 +10728,33 @@ mod tests {
         s.d.fermer().await;
     }
 
+    /// Une image que l'application d'un membre refuse (ici pour son type) avant que son PC ait tout reçu n'est pas dite reçue. Un flux
+    /// seulement lâché passe pour lu.
+    #[tokio::test]
+    async fn une_image_de_groupe_refusee_se_sait() {
+        use tokio::io::AsyncWriteExt;
+        let s = sessions("gl-image-refusee").await;
+        let (a, b) = (ep_local().await, ep_local().await);
+        let (chez_lui, chez_nous) = relier(&a, &b).await;
+        tokio::spawn(super::run_mesh_conn(s.d.col_b.clone(), Default::default(), s.chez_b.clone(), Default::default(), "ami".into(), chez_nous, 0));
+        let (mut flux, _retour) = chez_lui.open_bi().await.unwrap();
+        flux.write_all(&super::trame_image(super::GKIND_GIMG, &["g1", "Ana", "x.svg", "image/svg+xml"], &[0]).unwrap()).await.unwrap();
+        flux.flush().await.unwrap(); // sa fin n'est pas partie : son PC n'a pas tout
+        let issue = tokio::time::timeout(std::time::Duration::from_secs(20), flux.recue()).await.expect("il attend encore");
+        assert_eq!(issue, Err("image refusée par son application"));
+        for e in [a, b] {
+            e.close().await;
+        }
+        s.d.fermer().await;
+    }
+
     /// Une session remplacée finit, pour l'interface, avant que la suivante commence : sinon son appel, micro ouvert, et ses messages
     /// passeraient dans la conversation du nouveau pair. La dernière, fermée, libère la place.
     #[tokio::test]
     async fn une_session_remplacee_finit_avant_que_la_suivante_commence() {
         let d = duo().await;
         let slot = super::Slot::default();
-        let session = |lien: &crate::tunnel::Lien| tokio::spawn(super::run_conn(d.col_a.clone(), slot.clone(), Arc::default(), Default::default(), lien.clone(), true, d.ca.m()));
+        let session = |lien: &crate::tunnel::Lien| tokio::spawn(super::run_conn(d.col_a.clone(), slot.clone(), Arc::default(), Default::default(), lien.clone(), true, d.ca.m(), sans_coffre(), None));
         let etapes = || -> Vec<String> { d.col_a.0.lock().unwrap().iter().filter(|e| e.0.ends_with("connected")).map(|e| e.0.clone()).collect() };
         let premiere = session(&d.la);
         assert!(attendre(&d.col_a, |e| e.0 == "ghost-connected").await);
@@ -10427,7 +10782,6 @@ mod tests {
     /// reçoit un fichier.
     #[tokio::test]
     async fn un_lien_de_groupe_remplace_ne_dit_pas_son_pair_parti() {
-        use sha2::Digest;
         let (a, b) = (ep_local().await, ep_local().await);
         let d = crate::dossier_de_test::DossierDeTest::neuf("gl-maillage");
         let (s, mesh, settings) = (Arc::new(Collecteur::default()), super::Mesh::default(), super::Settings::default());
@@ -10445,7 +10799,8 @@ mod tests {
 
         let original = d.0.join("original");
         std::fs::write(&original, b"neuf mots").unwrap();
-        let envoi = super::send_one_gfile(&chez_lui, &original, "c.bin", 9, sha2::Sha256::digest(b"neuf mots").into());
+        let fichier = a_envoyer(&original, "c.bin", 9);
+        let envoi = super::send_one_gfile(&chez_lui, &fichier);
         let accord = async {
             assert!(attendre(&s, |e| e.0 == "ghost-grecv-offer").await);
             super::respond_gfile(&settings, nommes(&s, "ghost-grecv-offer")[0]["id"].as_u64().unwrap(), true);
@@ -10618,6 +10973,52 @@ mod tests {
     fn temoin(t: &str) -> impl Fn(&(String, serde_json::Value)) -> bool {
         let t = t.to_string();
         move |e| quoi(e, "journal") && e.1["texte"] == t
+    }
+
+    /// Le coffre s'ouvre, ou « N'accepter que mes amis appairés » s'allume, pendant qu'une session se monte : la coupure qui suit
+    /// ces gestes ne la trouve pas encore. Elle restait alors ouverte, sans identité vérifiée et sans masque.
+    #[tokio::test]
+    async fn une_session_inscrite_apres_la_coupure_est_relue() {
+        let (s, dossier) = securite_de_test("session-tardive");
+        let _garde = crate::dossier_de_test::DossierDeTest::garder(&dossier);
+        s.creer(phrase(), [1; 32]).await.unwrap();
+        let s = Arc::new(s);
+        let d = duo().await;
+        s.epingler_de_test(id(&d.b), &crate::tunnel::lien::pour("b", id(&d.b)), &dossier.join("paquets")).await;
+        let essai = |lien: crate::tunnel::Lien, chez_lui: crate::tunnel::Lien, appel: Option<u64>| {
+            let (col, slot, masques, s) = (Arc::new(Collecteur::default()), super::Slot::default(), d.ca.m(), s.clone());
+            async move {
+                let tache = tokio::spawn(super::run_conn(col.clone(), slot.clone(), Arc::default(), Default::default(), lien, false, masques, s, appel));
+                let fin = tokio::time::timeout(std::time::Duration::from_secs(3), chez_lui.closed()).await.ok().map(|e| match e {
+                    iroh::endpoint::ConnectionError::ApplicationClosed(f) => String::from_utf8(f.reason.to_vec()).unwrap(),
+                    autre => panic!("{autre:?}"),
+                });
+                if fin.is_some() {
+                    tache.await.unwrap();
+                }
+                let dits: Vec<String> = nommes(&col, "ghost-masque").iter().map(|v| v["quoi"].as_str().unwrap().to_string()).collect();
+                (fin, dits, slot.lock().await.conn.is_some())
+            }
+        };
+        // Anonyme, au nom d'un ami épinglé : le coffre s'est ouvert pendant la poignée de main.
+        let (la, lb) = crate::tunnel::lien::relier_anonyme(&d.a, &d.b, super::ALPN).await;
+        assert_eq!(essai(la, lb, None).await, (Some("tunnel:retrogradation".into()), vec!["session-tardive".into()], false));
+        assert!(s.session_tardive.swap(false, std::sync::atomic::Ordering::SeqCst), "l'ouverture du coffre ne le redirait pas");
+        // Identifiée : elle reste.
+        let (la, lb) = crate::tunnel::lien::relier_identifie(&d.a, &d.b, super::ALPN).await;
+        assert_eq!(essai(la, lb, None).await, (None, vec![], true));
+        assert!(!s.session_tardive.load(std::sync::atomic::Ordering::SeqCst));
+        // Le réglage s'est allumé pendant qu'elle se montait, que le pair appelle ou l'utilisateur.
+        let avant = s.appaires_allumages();
+        s.set_appaires_seulement(true).await.unwrap();
+        for appel in [None, Some(avant)] {
+            let (la, lb) = crate::tunnel::lien::relier_identifie(&d.a, &d.b, super::ALPN).await;
+            assert_eq!(essai(la, lb, appel).await.0, Some("tunnel:appaires-seulement".into()), "{appel:?}");
+        }
+        // Il était déjà allumé quand l'utilisateur a appelé : c'est son choix, la session reste.
+        let (la, lb) = crate::tunnel::lien::relier_identifie(&d.a, &d.b, super::ALPN).await;
+        assert_eq!(essai(la, lb, Some(s.appaires_allumages())).await, (None, vec![], true));
+        d.fermer().await;
     }
 
     /// La tâche de reprise s'arrête dès qu'on lâche les gardes, que la session finisse ou soit abandonnée, et

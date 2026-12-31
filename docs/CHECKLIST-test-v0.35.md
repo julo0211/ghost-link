@@ -126,4 +126,4 @@
   l'audio) : une seule question « Partager aussi le SON ? » après le lancement, écran comme fenêtre.
 - Destinataires d'un partage figés au **démarrage** du partage (un arrivant tardif : relancer le partage).
 - Images de chat **éphémères** (non persistées) ; images de groupe affichées seulement pour le groupe ouvert.
-- Transfert de gros fichiers : léger délai au démarrage (calcul du hash) — annulable. (#43 = optimisation reportée.)
+- Transfert de gros fichiers : le calcul de l'empreinte se fait pendant l'envoi depuis la 0.39 ; le destinataire voit l'offre tout de suite.

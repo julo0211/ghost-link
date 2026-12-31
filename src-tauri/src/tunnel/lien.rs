@@ -32,10 +32,34 @@ impl Ecriture<SendStream> {
         let _ = self.interieur_mut().reset(code);
     }
 
-    /// Attend que le PC du pair ait reçu tout ce flux, déjà fermé de notre côté. Rend aussi la main si le pair l'arrête ou si la
-    /// liaison tombe : la suite de l'échange dira si c'est un échec.
-    pub(crate) async fn arrive(&mut self) {
-        let _ = self.interieur_mut().stopped().await;
+    /// Attend que le PC du pair ait reçu tout ce flux, déjà fermé de notre côté : faux si la liaison tombe avant. Rend aussi la
+    /// main si le pair l'arrête : la suite de l'échange dira si c'est un échec.
+    pub(crate) async fn arrive(&mut self) -> bool {
+        self.interieur_mut().stopped().await.is_ok()
+    }
+
+    /// Comme `arrive`, pour une image : une erreur si l'application du pair l'a refusée en route (`Reception::refuser`).
+    pub(crate) async fn recue(&mut self) -> Result<bool, &'static str> {
+        match self.interieur_mut().stopped().await {
+            Ok(Some(IMAGE_REFUSEE)) => Err("image refusée par son application"),
+            issue => Ok(issue.is_ok()),
+        }
+    }
+
+    /// Se résout quand le pair cesse de lire ce flux, ou quand la liaison tombe : l'erreur qu'aurait rendue une écriture.
+    pub(crate) fn abandonne(&mut self) -> impl std::future::Future<Output = std::io::Error> + Send + 'static {
+        let fin = self.interieur_mut().stopped();
+        async move { fin.await.map_or(std::io::ErrorKind::NotConnected, |_| std::io::ErrorKind::ConnectionReset).into() }
+    }
+}
+
+/// Code d'arrêt d'une image refusée par une limite de ghost link : l'expéditeur sait alors qu'elle n'est pas arrivée.
+const IMAGE_REFUSEE: VarInt = VarInt::from_u32(1);
+
+impl Lecture<RecvStream> {
+    /// Refuse ce qui arrive sur ce flux, sans en lire la suite.
+    pub(crate) fn refuser(&mut self) {
+        let _ = self.interieur_mut().stop(IMAGE_REFUSEE);
     }
 }
 
@@ -177,7 +201,21 @@ impl Lien {
     /// dernière cellule remise à QUIC. `conversation` : un message de l'utilisateur, qui lance ou
     /// prolonge le trafic de couverture.
     pub(crate) async fn envoyer_trame(&self, trame: &[u8], conversation: bool) -> Result<(), &'static str> {
-        self.session.cadence.envoyer(trame, conversation).await
+        self.session.cadence.envoyer(trame, conversation).await.map(|_| ())
+    }
+
+    /// Comme `envoyer_trame`, puis attend que l'application du pair ait lu la trame entière. Faux si la liaison tombe avant :
+    /// personne ne sait alors s'il l'a eue. Un aller-retour d'ordinaire ; trois minutes sur une liaison morte que QUIC croit vive.
+    pub(crate) async fn envoyer_trame_lue(&self, trame: &[u8], conversation: bool) -> Result<bool, &'static str> {
+        let cadence = &self.session.cadence;
+        let fin = cadence.envoyer(trame, conversation).await?;
+        let mut lues = cadence.lues.subscribe();
+        let mut lue = std::pin::pin!(async { lues.wait_for(|n| *n >= fin).await.is_ok() });
+        Ok(tokio::select! {
+            oui = &mut lue => oui,
+            // Une réponse arrivée avec la fermeture se lit encore.
+            _ = self.conn.closed() => tokio::time::timeout(Duration::from_secs(1), lue).await.unwrap_or(false),
+        })
     }
 
     /// Met une trame en file sans attendre son départ (`envoyer_trame` l'attend).
@@ -336,7 +374,7 @@ fn conclure_faute_cellules(conn: &Connection, cadence: &Cadence) {
 /// Remet une cellule au réseau : un flux par cellule, sous l'époque du moment (une cellule compte
 /// comme du trafic pour le ratchet). Au plus `FENETRE` cellules à partir de la première que le pair n'a
 /// pas lue : les places se rendent dans l'ordre d'envoi, il n'en voit donc jamais arriver une trop en
-/// avance sur celle qui lui manque, si longue que soit la coupure.
+/// avance sur celle qui lui manque, si longue que soit la coupure. `Cadence::lues` avance dans le même ordre.
 fn emetteur(conn: Connection, etat: Arc<EtatRatchet>, cadence: Arc<Cadence>) -> impl FnMut(Zeroizing<Vec<u8>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<()>> + Send>> {
     let fenetre = Arc::new(tokio::sync::Semaphore::new(cadence::FENETRE));
     let mut precedente: Option<tokio::sync::oneshot::Receiver<()>> = None;
@@ -344,6 +382,7 @@ fn emetteur(conn: Connection, etat: Arc<EtatRatchet>, cadence: Arc<Cadence>) -> 
         let (conn, etat, cadence, fenetre) = (conn.clone(), Arc::clone(&etat), Arc::clone(&cadence), Arc::clone(&fenetre));
         let (rendue, suivante) = tokio::sync::oneshot::channel::<()>();
         let avant = precedente.replace(suivante);
+        let jusque = cadence.sortis(); // cette cellule vient d'en sortir
         Box::pin(async move {
             let place = fenetre.acquire_owned().await.ok()?;
             let (s, mut retour) = conn.open_bi().await.ok()?;
@@ -354,15 +393,21 @@ fn emetteur(conn: Connection, etat: Arc<EtatRatchet>, cadence: Arc<Cadence>) -> 
             envoi.shutdown().await.ok()?;
             tokio::spawn(async move {
                 let _place = place;
-                let _rendue = rendue; // lâchée à la fin de la tâche : la place d'après peut se rendre
                 // Le pair ferme son sens du flux quand il a lu la cellule, et le remet à zéro quand il
                 // la refuse (époque effacée, en-tête arrivé trop tard) : elle ne lui parviendra pas,
                 // et les messages suivants resteraient bloqués derrière elle.
-                if let Err(ReadError::Reset(_)) = retour.read(&mut [0u8; 1]).await {
+                let reponse = retour.read(&mut [0u8; 1]).await;
+                if let Err(ReadError::Reset(_)) = reponse {
                     conclure_faute_cellules(&conn, &cadence);
                 }
-                if let Some(avant) = avant {
-                    let _ = avant.await;
+                let toutes_avant = match avant {
+                    Some(avant) => avant.await.is_ok(),
+                    None => true,
+                };
+                // La place d'après peut se rendre : `rendue` part si tout est lu jusqu'ici, et sinon tombe avec cette tâche.
+                if reponse.is_ok() && toutes_avant {
+                    cadence.lues.send_replace(jusque);
+                    let _ = rendue.send(());
                 }
             });
             Some(())
@@ -1192,6 +1237,54 @@ mod tests {
             assert!(texte.contains("dans l'ordre"), "{texte}");
         }
         assert!(la.envoyer_trame(b"apres", true).await.is_err(), "un envoi sur un lien fermé doit échouer");
+        a.close().await;
+        b.close().await;
+    }
+
+    /// Un message est reçu quand l'application du pair en a lu la dernière cellule et toutes celles d'avant, pas quand il est
+    /// parti. La liaison tombe d'ici là : l'expéditeur sait qu'il ne sait pas.
+    #[tokio::test]
+    async fn un_message_n_est_recu_que_lu_en_entier() {
+        let (a, b) = (point().await, point().await);
+        for (lues, fermee, attendu) in [(3, false, Some(true)), (3, true, Some(true)), (2, false, None), (2, true, Some(false)), (0, true, Some(false))] {
+            let (la, lb) = relier_anonyme_au_rythme(&a, &b, ALPN_TEST, reglages(3_600_000), rythme_court(false)).await;
+            let chez_a = la.clone();
+            let mut envoi = tokio::spawn(async move { chez_a.envoyer_trame_lue(&vec![3u8; 2 * cadence::CHARGE_MAX + 10], true).await });
+            let mut flux = vec![];
+            while flux.len() < 3 {
+                flux.push(lb.connexion().accept_bi().await.unwrap());
+            }
+            // La dernière d'abord : lue seule, elle ne dit rien des autres.
+            for (s, r) in flux.iter_mut().rev().take(lues) {
+                assert!(!envoi.is_finished());
+                r.read_to_end(4 * CELLULE).await.unwrap();
+                s.finish().unwrap();
+                s.stopped().await.unwrap(); // la réponse est chez l'expéditeur
+            }
+            if fermee {
+                lb.close(0u32.into(), b"fin");
+            }
+            let issue = tokio::time::timeout(Duration::from_millis(1500), &mut envoi).await.ok().map(|r| r.unwrap().unwrap());
+            assert_eq!(issue, attendu, "{lues} cellules lues, fermée : {fermee}");
+            envoi.abort();
+        }
+        // Un flux ordinaire (image) : reçu par le PC du pair, refusé par son application, ou liaison coupée avant.
+        let (la, lb) = relier_anonyme_au_rythme(&a, &b, ALPN_TEST, reglages(3_600_000), rythme_court(false)).await;
+        let (mut w, _r) = la.open_bi().await.unwrap();
+        w.write_all(b"image").await.unwrap();
+        w.flush().await.unwrap();
+        lb.accept_bi().await.unwrap().1.refuser();
+        assert_eq!(w.recue().await, Err("image refusée par son application"));
+        for coupee in [false, true] {
+            let (mut w, _r) = la.open_bi().await.unwrap();
+            w.write_all(b"image").await.unwrap();
+            w.shutdown().await.unwrap();
+            if coupee {
+                la.close(0u32.into(), b"fin");
+            }
+            assert_eq!(w.arrive().await, !coupee);
+            assert_eq!(w.recue().await, Ok(!coupee));
+        }
         a.close().await;
         b.close().await;
     }

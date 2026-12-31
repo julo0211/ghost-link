@@ -122,7 +122,7 @@ demandent qu'une instance.
 - [ ] **Images en rafale** (2 personnes) — A envoie à B trois photos de 4-5 Mo d'affilée, en 1-à-1 puis
       dans un groupe. B les reçoit toutes, OU voit « Une image de A n'a pas été affichée (trop d'images
       en vol)… » : jamais une perte sans trace. (Quota par connexion : 24 Mio, soit environ 8 Mo d'images
-      en même temps ; l'expéditeur n'est pas prévenu — rien ne part sur le fil.)
+      en même temps ; l'expéditeur ne l'apprend qu'au groupe, et si elle est refusée en route : « non reçu par … ».)
 - [ ] **Invite de confidentialité vidéo** (2 personnes, appel de groupe) — chez B, efface la clé
       `ghostlink_video_ok` (ou installation neuve). A allume puis coupe sa caméra plusieurs fois en une
       minute → B ne voit qu'UNE boîte de confidentialité. Si B refuse : aucune autre boîte pendant

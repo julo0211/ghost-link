@@ -179,6 +179,11 @@ const SCENARIOS = {
     q("#chatInput").value = "quatre"; q("#btnChat").click(); await dormir(100); r.envoyee = bulles().at(-1);
     emettre("ghost-masque", { peer: A, quoi: "texte-refuse", texte: "refusé", numero: 4 }); await dormir(50); r.refusee = bulles().at(-1);
     rendre(r);`],
+  "session refermée": [...DEFAUT, `
+    const lu = () => visible("#noticeBanner") ? q("#noticeText").textContent : "", r = {};
+    emettre("ghost-masque", { peer: A, quoi: "session-anonyme", texte: "x" }); await dormir(50); r.anonyme = lu();
+    emettre("ghost-masque", { peer: A, quoi: "session-tardive", texte: "La session avec {nom} est refermée." }); await dormir(50); r.tardive = lu();
+    rendre(r);`],
   "rang des avis": [...DEFAUT, `
     ETAT.statut = "complet"; emettre("ghost-connected", A); await dormir(200); const S = A, r = {};
     const vue = () => q("#masquePastille").className + " | " + q("#masquePastille").textContent;
@@ -293,6 +298,12 @@ page("p9_ui_page_le_code_attend_l_accord_quand_les_captures_voient_la_fenetre", 
   assert.equal(s.accepte.code, "CODE-DE-TRANSFERT");
   assert.match(s.accepte.aide, /n'est pas cachée aux captures/);
   assert.doesNotMatch(s.accepte.aide, /exclue des captures/);
+});
+
+page("p9_ui_page_une_session_refermee_d_elle_meme_se_dit", (r) => {
+  const s = r("session refermée");
+  assert.equal(s.anonyme, "", "l'ouverture du coffre a déjà sa bannière");
+  assert.equal(s.tardive, "La session avec Bérénice est refermée.");
 });
 
 page("p9_ui_page_la_consigne_de_detruire_la_cle_survit_a_la_fermeture", (r) => {

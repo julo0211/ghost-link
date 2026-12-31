@@ -2605,7 +2605,7 @@ mod tests {
             w.start_file("[Content_Types].xml", o).unwrap();
             w.write_all(b"<Types/>").unwrap();
             w.start_file("docProps/core.xml", o).unwrap();
-            w.write_all(b"<cp:coreProperties><dc:creator>Jules SECRET</dc:creator></cp:coreProperties>")
+            w.write_all(b"<cp:coreProperties><dc:creator>Alice SECRET</dc:creator></cp:coreProperties>")
                 .unwrap();
             w.start_file("word/document.xml", o).unwrap();
             w.write_all(b"<w:document>hello</w:document>").unwrap();
@@ -2643,7 +2643,7 @@ mod tests {
             w.start_file("mimetype", o).unwrap();
             w.write_all(b"application/vnd.oasis.opendocument.text").unwrap();
             w.start_file("meta.xml", o).unwrap();
-            w.write_all(b"<office:document-meta><dc:creator>Jules SECRET</dc:creator></office:document-meta>")
+            w.write_all(b"<office:document-meta><dc:creator>Alice SECRET</dc:creator></office:document-meta>")
                 .unwrap();
             w.start_file("settings.xml", o).unwrap();
             w.write_all(
@@ -2723,7 +2723,7 @@ mod tests {
             "Pages" => pages_id,
         });
         let info_id = doc.add_object(dictionary! {
-            "Author" => Object::string_literal("Jules SECRET"),
+            "Author" => Object::string_literal("Alice SECRET"),
         });
         doc.trailer.set("Root", catalog_id);
         doc.trailer.set("Info", info_id);

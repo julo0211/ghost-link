@@ -286,6 +286,8 @@ pub(crate) struct Cadence {
     /// Cellules parties, et combien étaient des leurres (diagnostic, jamais envoyé).
     pub(crate) parties: AtomicU64,
     pub(crate) leurres: AtomicU64,
+    /// Jusqu'à quelle position de la file l'application du pair a tout lu (`emetteur`).
+    pub(crate) lues: tokio::sync::watch::Sender<u64>,
 }
 
 impl Cadence {
@@ -298,6 +300,7 @@ impl Cadence {
             echec: OnceLock::new(),
             parties: AtomicU64::new(0),
             leurres: AtomicU64::new(0),
+            lues: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -305,19 +308,30 @@ impl Cadence {
         self.sortie.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Envoie une trame ; rend la main quand sa dernière cellule est remise à QUIC.
-    pub(crate) async fn envoyer(&self, trame: &[u8], conversation: bool) -> Result<(), &'static str> {
-        self.deposer(trame, conversation)?.await.map_err(|_| FERME)
+    /// Position de la file atteinte par la dernière cellule partie.
+    pub(crate) fn sortis(&self) -> u64 {
+        self.sortie().file.sortis
+    }
+
+    /// Envoie une trame ; rend la main quand sa dernière cellule est remise à QUIC. Rend la position de sa fin dans la file :
+    /// le pair a lu la trame entière quand `lues` l'atteint.
+    pub(crate) async fn envoyer(&self, trame: &[u8], conversation: bool) -> Result<u64, &'static str> {
+        let (fin, partie) = self.placer(trame, conversation)?;
+        partie.await.map(|()| fin).map_err(|_| FERME)
     }
 
     /// Met une trame en file sans attendre : sa place est prise au retour. Le récepteur se résout quand
     /// sa dernière cellule est remise à QUIC, ou échoue si le lien se ferme avant. `conversation` : un
     /// message de l'utilisateur, qui lance ou prolonge la couverture.
     pub(crate) fn deposer(&self, trame: &[u8], conversation: bool) -> Result<oneshot::Receiver<()>, &'static str> {
+        self.placer(trame, conversation).map(|(_, partie)| partie)
+    }
+
+    fn placer(&self, trame: &[u8], conversation: bool) -> Result<(u64, oneshot::Receiver<()>), &'static str> {
         if trame.len() > TRAME_MAX {
             return Err("message trop long pour être envoyé");
         }
-        let partie = {
+        let place = {
             let mut s = self.sortie();
             if s.arretee {
                 return Err(FERME);
@@ -331,10 +345,10 @@ impl Cadence {
             if conversation {
                 self.prolonger(&mut s);
             }
-            rx
+            (fin, rx)
         };
         self.reveil.notify_one();
-        Ok(partie)
+        Ok(place)
     }
 
     /// Un message de conversation est parti ou arrivé : la couverture dure encore un moment.

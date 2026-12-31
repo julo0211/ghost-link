@@ -191,6 +191,10 @@ pub(crate) struct Lecture<R> {
 }
 
 impl<R: AsyncRead + Unpin> Lecture<R> {
+    pub(crate) fn interieur_mut(&mut self) -> &mut R {
+        &mut self.interieur
+    }
+
     pub(crate) fn new(interieur: R, cle: &Secret<32>) -> Self {
         Self { interieur, boite: Boite::new(cle), compteur: 0, etat: Etat::Entete { lu: 0, octets: [0; 4] }, clair: Zeroizing::new(Vec::new()), pos: 0, fin_vue: false }
     }

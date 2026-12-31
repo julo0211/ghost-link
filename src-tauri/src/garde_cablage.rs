@@ -85,13 +85,16 @@ const RESEAU: &[Cablage] = &[
         "pub async fn send_file(",
         &[
             ("refuser_fichier_de_masque(path).await?;", "une moitié de masque ne passe jamais par le réseau"),
-            ("let hash = sha256_file_prog(p, Some(send_cancel), dire).await?;", "« Annuler » arrête aussi le calcul de l'empreinte, et l'interface le sait"),
             ("attendre_l_accord(&mut recv).await", "l'offre attend la réponse du pair"),
             (
                 "if let Err(e) = sauf_annulation(send_cancel, accord).await { send.reset(0u32.into()); return Err(e); }",
                 "rien ne part sans cet accord, et « Annuler » retire l'offre chez lui",
             ),
             ("send_one_part(", "les octets ne partent qu'ensuite"),
+            (
+                "let donnee = sauf_annulation(send_cancel, empreinte.donner(&mut send, avance));",
+                "« Annuler » arrête aussi le calcul de l'empreinte, et l'interface le sait",
+            ),
             (
                 "if let Err(e) = clore(&mut send, send_cancel).await { send.reset(0u32.into()); return Err(e); }",
                 "le pair sait que tout est parti, et « Annuler » vaut encore s'il n'absorbe plus rien",
@@ -122,8 +125,28 @@ const RESEAU: &[Cablage] = &[
                 "let ep = if is_friend { net.perm.clone() } else { net.eph.lock().await.endpoint.clone() };",
                 "un inconnu ne voit que le code du moment, jamais le code permanent",
             ),
+            (
+                "let allumages = net.securite.appaires_allumages();",
+                "lu avant de composer : « appairés seulement » allumé pendant l'appel le ferme, déjà allumé non",
+            ),
             ("composer_quic(&ep,", "la connexion part bien de l'identité choisie"),
+            ("Some(allumages)).await", "la session sait que c'est l'utilisateur qui a appelé, et depuis quand"),
         ],
+    ),
+    (
+        "async fn diffuser_image(",
+        &[("flux.recue().await", "une image que l'application d'un membre a refusée n'est pas dite reçue")],
+    ),
+    (
+        "async fn envoyer_aux_membres(",
+        &[("taille_lisible(a_lire.chemin()).await?", "un fichier que ce PC ne peut pas lire n'est proposé à personne")],
+    ),
+    (
+        "async fn send_one_gfile(",
+        &[(
+            "tout_est_parti(tasks, empreinte.donner(&mut send, |_| {})).await",
+            "au groupe aussi, un envoi perdu pendant le calcul de l'empreinte s'arrête aussitôt",
+        )],
     ),
 ];
 

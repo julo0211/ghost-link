@@ -315,7 +315,7 @@ administrateur), sauf mention. Ne rien corriger sur le PC pendant le test : on c
       vidéo WebRTC, si elle est activée), la bannière de A nomme B, celle de B dit « ce pair n'accepte que
       ses amis appairés » ; C reste relié.
       Dans le panneau du groupe de A, B porte le badge « non appairé » ; rouvrir le groupe n'appelle pas B.
-      A clique « Se connecter » vers B : la session s'ouvre. Appairer A et B (🤝) : B revient dans le
+      A clique « Se connecter » vers B : la session s'ouvre et reste ouverte. Appairer A et B (🤝) : B revient dans le
       groupe sans rouvrir l'appli. Éteindre l'option : un membre épinglé revient aussi.
 - [ ] **Groupe de trois PC du lot** : chat, images, appel, partage natif ; un membre qui ferme
       l'appli puis la relance et n'ouvre son coffre qu'une minute plus tard rejoint le groupe sans
@@ -829,7 +829,8 @@ pas encore si « exiger » est posé.
 > réadmet avec ses volumes. M'exclure MOI demande 60 % de TOUS les membres ; 60 % des seuls membres
 > que je vois en ligne ne donne qu'un avis, une fois par tour de vote. Un même pair ne peut pas
 > laisser plus de 16 offres de fichier de groupe sans réponse. Un texte, une image ou un fichier qui
-> manque un membre relié le dit (« non reçu par … ») ; parti chez personne, il est dit non envoyé. Les
+> manque un membre relié le dit (« non reçu par … ») ; parti chez personne, il est dit non envoyé. Si la
+> liaison d'un membre meurt avant sa réponse, le texte ou l'image dit « peut-être pas reçu par … ». Les
 > textes d'un groupe disent « relié », pas « en ligne » : un membre en ligne peut ne pas l'être.
 >
 > **Déjà vérifié sur une machine :** tests UI de `exclusion-logique.ts`, `consentement-logique.ts` et
@@ -966,6 +967,13 @@ Le vote se lance par le bouton 🚫 qui apparaît au survol de la pastille d'un 
 - [ ] **« Annuler » pendant la vérification** (session à deux) : B reçoit un fichier de plusieurs Go et
       clique « Annuler » pendant « 🔎 vérification … % » : la barre disparaît aussitôt, le Journal dit
       « Réception annulée », et rien ne reste dans le dossier de réception.
+- [ ] **Un fichier énorme est proposé tout de suite** (50 Go ou plus, à deux puis au groupe) : B voit l'offre
+      dans la seconde, sans attendre le calcul de l'empreinte chez A ; il arrive entier et vérifié. Sur un
+      disque lent, A peut lire « 🔎 tout est parti, empreinte du fichier : … % » et B « 🔎 l'expéditeur finit
+      de calculer l'empreinte… » avant la vérification.
+- [ ] **PC débranché en plein groupe** : A, B et C dans un groupe ; couper le réseau de C, puis A écrit un
+      texte et envoie une image. Trois minutes plus tard au plus, les deux bulles de A disent « ⚠️ peut-être
+      pas reçu par C (liaison coupée avant la réponse) » ; celles que B et C ont lues n'ont pas de note.
 - [ ] **Beaucoup de petits fichiers à la suite** : A en envoie une vingtaine au groupe, B les accepte un
       par un : tous arrivent, et aucun n'est annoncé « non reçu » chez A.
 - [ ] **Le fichier affiché reste envoyable toute la session** : choisir (ou glisser) un fichier A ;

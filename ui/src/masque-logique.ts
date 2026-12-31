@@ -12,7 +12,7 @@ export type StatutMasque =
 export type QuoiMasque =
   | "attente" | "pret" | "absent" | "inutilisable" | "restauration" | "pair-restaure" | "non-recus" | "manquants"
   | "non-recus-corrige" | "refus" | "refuse-par-l-ami" | "texte-refuse" | "reste-bas" | "etat-bas" | "zone-reemployee"
-  | "etat-non-ecrit" | "annonce-non-ecrite" | "export-interrompu" | "coupure" | "session-anonyme" | "journal";
+  | "etat-non-ecrit" | "annonce-non-ecrite" | "export-interrompu" | "coupure" | "session-anonyme" | "session-tardive" | "journal";
 
 /** Textes écrits par l'interface. `{nom}` = le nom de l'ami (surnom local, puis nom du carnet) ; les
  *  autres marqueurs sont remplis par `dire`. */

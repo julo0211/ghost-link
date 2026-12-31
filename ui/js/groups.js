@@ -10,9 +10,9 @@ import { showTab } from "./session.js";
 import { startAliasEdit } from "./friends.js";
 import { badgeNonAppaire } from "./securite.js";
 import { makeIncomingPrivacyGate } from "./privacy-gate.js";
-import { avertirDuFichierRecu, imagePropre, montrerImageGroupe } from "./transfer.js";
+import { avertirDuFichierRecu, envoyerImageGroupe, imagePropre } from "./transfer.js";
 import { annoterBulle } from "./masque.js";
-import { effectifGroupe, noteManques, noteNonEnvoye } from "./diffusion-logique.js";
+import { effectifGroupe, noteNonEnvoye, notePertes } from "./diffusion-logique.js";
 import { mimeDepuisOctets } from "./mime-octets.js";
 import { doitJournaliser, codeDeTrame } from "./partage-logique.js";
 import { enregistrerVote, voixVivantes, denominateur, verdictExclusion, texteAvisExclusion, effectifTotal, AvisParTour, retirerDeLAppel, aReadmettre, } from "./exclusion-logique.js";
@@ -690,12 +690,14 @@ function renderGroupMsgs() {
     box.replaceChildren();
     (S.groupMsgs[S.openGroupId || ""] || []).forEach(addGroupMsgDom);
 }
-/** Dit sous un message envoyé ce qu'il est devenu : dans le tampon (rejoué avec lui) et sur sa bulle. */
+/** Dit sous un message envoyé ce qu'il est devenu : dans le tampon (rejoué avec lui) et sur sa bulle. Faux si la note n'est pas à
+ *  l'écran (autre vue, groupe fermé, message éphémère effacé) : la dire ailleurs. */
 function noterMsgGroupe(msg, note) {
     msg.note = note;
     const bulle = bullesGroupe.get(msg);
     if (bulle)
         annoterBulle(bulle, note);
+    return !!bulle?.checkVisibility();
 }
 function pushGroupMsg(id, author, text, who, from) {
     const msg = { author, from, text, who, t: maintenant() };
@@ -742,16 +744,19 @@ async function sendGroupMsg() {
     if (!g)
         return;
     // Couche 6 : le message part en cellules, au prochain créneau ; on l'affiche sans attendre. Sa bulle dit
-    // ensuite quels membres reliés ne l'ont pas reçu. Rust rend une erreur s'il n'est parti chez PERSONNE
+    // ensuite quels membres reliés ne l'ont pas reçu, ou peut-être pas : une liaison morte peut ne se savoir
+    // qu'après trois minutes. Rust rend une erreur, tout de suite, s'il n'est parti chez PERSONNE
     // (aucun autre membre relié compris) : elle doit se voir, et le texte revient dans le champ, comme à
     // deux (leçon n° 7).
     champ.value = "";
     const msg = pushGroupMsg(g.id, myName() || "moi", text, "me");
     try {
-        const manques = await invoke("send_gchat", { members: g.members, gid: g.id, name: myName(), text });
-        const note = noteManques(manques.map((c) => memberName(c)));
-        if (note)
-            noterMsgGroupe(msg, note);
+        const note = notePertes(await invoke("send_gchat", { members: g.members, gid: g.id, name: myName(), text }), memberName);
+        if (note && !noterMsgGroupe(msg, note)) {
+            const t = "💬 Message au groupe « " + g.name + " » : " + note;
+            log(t);
+            notifier(t);
+        }
     }
     catch (e) {
         noterMsgGroupe(msg, noteNonEnvoye(String(e)));
@@ -790,15 +795,7 @@ async function sendImageGroup(f) {
     }
     try {
         const p = await imagePropre(f); // couche 9 : ré-encodée avant affichage et envoi
-        const manques = await invoke("send_gimg", {
-            members: g.members,
-            gid: g.id,
-            author: myName(),
-            name: f.name,
-            mime: p.mime,
-            data: Array.from(p.octets),
-        });
-        montrerImageGroupe(g, p.octets, p.mime, manques);
+        await envoyerImageGroupe(g, f.name, p.octets, p.mime);
     }
     catch (e) {
         log("Image de groupe : " + e);

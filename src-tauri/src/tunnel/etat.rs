@@ -18,7 +18,7 @@ use crate::net::GROUP_ALPN;
 use iroh::endpoint::{Connection, ConnectionError};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore};
@@ -49,6 +49,10 @@ const POIGNEES_SIMULTANEES: usize = 16;
 /// même temps) ; la borne empêche un pair hostile d'empiler des connexions qui attendent.
 const POIGNEES_EN_ATTENTE: usize = 64;
 const ATTENTE_POIGNEE: Duration = Duration::from_secs(5);
+/// Les mêmes bornes, à part, pour qui n'est pas encore connu : une identité iroh est gratuite, et un inconnu ne doit pas
+/// pouvoir tenir les places des amis.
+const INCONNUS_SIMULTANES: usize = 4;
+const INCONNUS_EN_ATTENTE: usize = 16;
 /// Poignées de main avec UN pair qui attendent ou tiennent son tour (voir `Pupitre`) ; au-delà,
 /// « busy ». L'usage légitime en compte une ou deux.
 const MAX_TOURS_PAR_PAIR: usize = 4;
@@ -110,6 +114,19 @@ struct DejaDit {
     cle: Option<String>,
 }
 
+/// Places des poignées de main entrantes.
+struct Places {
+    menees: Arc<Semaphore>,
+    /// Celles-là, plus celles qui attendent.
+    admises: Arc<Semaphore>,
+}
+
+impl Places {
+    fn new(menees: usize, admises: usize) -> Self {
+        Self { menees: Arc::new(Semaphore::new(menees)), admises: Arc::new(Semaphore::new(admises)) }
+    }
+}
+
 pub struct Securite {
     dossier: PathBuf,
     /// Coût Argon2id d'un coffre CRÉÉ ici (un coffre existant garde les siens).
@@ -119,8 +136,13 @@ pub struct Securite {
     puce: Arc<dyn Puce>,
     pub(crate) appairages: Appairages,
     cles_changees: StdMutex<HashMap<[u8; 32], PaquetPair>>,
-    poignees: Arc<Semaphore>,
-    file_poignees: Arc<Semaphore>,
+    places: Places,
+    places_inconnus: Places,
+    /// Une session anonyme vient d'être fermée après coup (`net::run_conn`) : l'ouverture du coffre en cours le redit, la page que
+    /// l'avis visait se recharge.
+    pub(crate) session_tardive: AtomicBool,
+    /// Voir `appaires_allumages`.
+    allumages: AtomicU64,
     signalements: StdMutex<HashMap<[u8; 32], Instant>>,
     /// Voir `dire_une_fois` et `cle_a_annoncer`.
     deja_dits: StdMutex<HashMap<[u8; 32], DejaDit>>,
@@ -376,8 +398,10 @@ impl Securite {
             puce,
             appairages: Appairages::default(),
             cles_changees: StdMutex::new(HashMap::new()),
-            poignees: Arc::new(Semaphore::new(POIGNEES_SIMULTANEES)),
-            file_poignees: Arc::new(Semaphore::new(POIGNEES_EN_ATTENTE)),
+            places: Places::new(POIGNEES_SIMULTANEES, POIGNEES_EN_ATTENTE),
+            places_inconnus: Places::new(INCONNUS_SIMULTANES, INCONNUS_EN_ATTENTE),
+            session_tardive: AtomicBool::new(false),
+            allumages: AtomicU64::new(0),
             signalements: StdMutex::new(HashMap::new()),
             deja_dits: StdMutex::new(HashMap::new()),
             pupitres: StdMutex::new(HashMap::new()),
@@ -738,11 +762,18 @@ impl Securite {
         };
         let avant = trousseau.sauvegarder(&[0; 32]);
         trousseau.appaires_seulement = on;
+        self.allumages.fetch_add(on.into(), Ordering::SeqCst);
         let res = Self::enregistrer(coffre, trousseau).await;
         if res.is_err() {
             trousseau.restaurer(avant);
         }
         res
+    }
+
+    /// Combien de fois ce réglage a été allumé depuis le lancement. Un appel que fait l'utilisateur ne craint que l'allumage qui le
+    /// suit : ouvrir le coffre, qui garde le réglage, n'en est pas un.
+    pub(crate) fn appaires_allumages(&self) -> u64 {
+        self.allumages.load(Ordering::SeqCst)
     }
 
     /// « N'accepter que mes amis appairés » écarte-t-il ce pair : réglage allumé, pair non appairé ?
@@ -1031,15 +1062,14 @@ impl Securite {
 
     /// Répondeur. `None` : refusée (la connexion est déjà fermée, avec son motif).
     pub(crate) async fn accueillir(&self, s: &dyn Signaler, conn: Connection, alpn: &[u8], id_local: [u8; 32], ephemere: bool, premier: PremierContact) -> Option<(Lien, Issue)> {
-        let Ok(_place) = self.file_poignees.clone().try_acquire_owned() else {
-            conn.close(0u32.into(), b"busy");
-            return None;
-        };
-        let Ok(Ok(_permis)) = tokio::time::timeout(ATTENTE_POIGNEE, self.poignees.clone().acquire_owned()).await else {
-            conn.close(0u32.into(), b"busy");
-            return None;
-        };
         let pair = *conn.remote_id().as_bytes();
+        // Seule une demande de session vient d'un inconnu : ailleurs, l'appelant a déjà trié (ami d'un groupe, code affiché).
+        let inconnu = premier == PremierContact::ApresAccord && !self.connait(&pair).await;
+        let places = if inconnu { &self.places_inconnus } else { &self.places };
+        let Ok(_admise) = places.admises.clone().try_acquire_owned() else {
+            conn.close(0u32.into(), b"busy");
+            return None;
+        };
         // Un pair joint sur notre identité éphémère n'a ni épingle ni secret d'appairage : rien à
         // sérialiser.
         let _tour = if ephemere {
@@ -1052,6 +1082,11 @@ impl Securite {
                     return None;
                 }
             }
+        };
+        // Après le tour : un pair qui l'attend ne retient pas la place d'un autre.
+        let Ok(Ok(_menee)) = tokio::time::timeout(ATTENTE_POIGNEE, places.menees.clone().acquire_owned()).await else {
+            conn.close(0u32.into(), b"busy");
+            return None;
         };
         let prep = self.preparer(pair, ephemere).await;
         let code = if alpn == APPAIRAGE_ALPN { self.appairages.secret_pour(&pair) } else { None };
@@ -1093,6 +1128,12 @@ impl Securite {
     /// celui qui saisit fermait, ce message pouvait se perdre, et il restait seul à se croire appairé.
     pub(crate) async fn accueillir_appairage(&self, s: &dyn Signaler, conn: Connection, id_local: [u8; 32]) {
         let pair = *conn.remote_id().as_bytes();
+        // Ni bannière ni filtre d'amis devant cet ALPN : sans code affiché pour lui, ce pair n'entre pas, ne prend aucune
+        // place et ne fait rien afficher ici. Celui qui saisit un code lit ce motif.
+        if self.appairages.secret_pour(&pair).is_none() {
+            conn.close(0u32.into(), b"tunnel:appairage-non-attendu");
+            return;
+        }
         let Some((lien, issue)) = self.accueillir(s, conn, APPAIRAGE_ALPN, id_local, false, PremierContact::Retenir).await else {
             return;
         };
@@ -1311,6 +1352,7 @@ mod tests {
         s.ouvrir(Zeroizing::new(b"une phrase de passe".to_vec()), [2; 32]).await.unwrap();
         assert_eq!(s.mon_empreinte().await.unwrap(), empreinte, "même racine, même empreinte");
         assert!(s.appaires_seulement().await);
+        assert_eq!(s.appaires_allumages(), 0, "ouvrir le coffre couperait un appel que l'utilisateur vient de faire");
         match &*s.etat.lock().await {
             EtatCoffre::Ouvert { trousseau, .. } => assert_eq!(trousseau.identite().paquet().id_iroh, [2; 32], "paquet ré-émis"),
             _ => panic!("coffre fermé"),
@@ -2353,8 +2395,47 @@ mod tests_reseau {
         Ok(issue.mode)
     }
 
-    /// L'ALPN d'appairage ne sert qu'à l'appairage. Aucun contrôle d'accès ne la précède et elle
-    /// retient dès la poignée de main : tout autre mode y est refusé, avant l'échange des paquets.
+    /// Quatre identités iroh, gratuites, suffisaient à tenir les seize poignées de main entrantes, trente secondes à la
+    /// fois : un ami déjà épinglé lisait « trop de demandes ». Les inconnus ont leurs propres places.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn des_inconnus_muets_ne_prennent_pas_la_place_d_un_ami() {
+        let (ami, b) = (cote("a").await, cote("b").await);
+        assert_eq!(session(&ami, &b, ALPN_FICHIER, None).await, Ok(Mode::Identifie));
+        let mut muettes = Vec::new();
+        for _ in 0..POIGNEES_SIMULTANEES / MAX_TOURS_PAR_PAIR {
+            let inconnu = point(None).await;
+            for _ in 0..MAX_TOURS_PAR_PAIR {
+                muettes.push((inconnu.clone(), inconnu.connect(b.ep.addr(), ALPN_DEMANDE).await.unwrap()));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await; // chacune a pris sa place, ou s'est vu répondre « busy »
+        assert_eq!(session(&ami, &b, ALPN_DEMANDE, None).await, Ok(Mode::Identifie));
+        assert!(muettes.iter().any(|(_, c)| c.close_reason().is_none()), "aucune connexion muette n'était en attente : l'essai ne prouve rien");
+        for c in [&ami, &b] {
+            let _ = std::fs::remove_dir_all(&c.dossier);
+        }
+    }
+
+    /// L'appairage n'a ni bannière ni filtre d'amis devant lui : sans code affiché pour ce pair, il n'y prend aucune place
+    /// et ne fait rien afficher. Une connexion muette y tenait la sienne trente secondes, à qui voulait, « amis uniquement »
+    /// allumé ou non.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sans_code_affiche_l_appairage_ne_prend_aucune_place() {
+        let (a, b) = (cote("a").await, cote("b").await);
+        let muette = a.ep.connect(b.ep.addr(), APPAIRAGE_ALPN).await.unwrap();
+        let fin = tokio::time::timeout(Duration::from_secs(5), muette.closed()).await.expect("une connexion muette a gardé sa place");
+        assert_eq!(motif_du_pair(&fin).as_deref(), Some("appairage-non-attendu"));
+        // Celui qui saisit un code que personne n'a affiché lit pourquoi ; en face, rien ne s'affiche.
+        let code = lire_code(&a.securite.afficher_code(&code_de(&b.id())).await.unwrap()).unwrap();
+        assert_eq!(session(&a, &b, APPAIRAGE_ALPN, Some(&code)).await, Err(expliquer("appairage-non-attendu").unwrap().to_string()));
+        assert!(b.signaux.noms().is_empty(), "{:?}", b.signaux.noms());
+        for c in [&a, &b] {
+            let _ = std::fs::remove_dir_all(&c.dossier);
+        }
+    }
+
+    /// L'ALPN d'appairage ne sert qu'à l'appairage. Elle retient dès la poignée de main : même un code affiché, tout
+    /// autre mode y est refusé, avant l'échange des paquets.
     /// Avant, un SALUT identifié y déposait une épingle et 1 Mo de clé sans qu'aucun code soit
     /// affiché ; en changeant d'identifiant à chaque fois, un inconnu remplissait le trousseau.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2363,6 +2444,7 @@ mod tests_reseau {
         let fichier = b.dossier.join(NOM_COFFRE);
         let avant = std::fs::read(&fichier).unwrap();
         let refus = expliquer("mode").unwrap().to_string();
+        let affiche = b.securite.afficher_code(&code_de(&a.id())).await.unwrap(); // sans lui, rien n'entre du tout
 
         let identifie = session(&a, &b, APPAIRAGE_ALPN, None).await;
         // Le répondeur a conclu quand il a signalé son refus, ou (à tort) épinglé.
@@ -2382,7 +2464,6 @@ mod tests_reseau {
         assert_eq!(anonyme.map(|(_, i)| i.mode).map_err(|e| expliquer_erreur(&e)), Err(refus));
 
         // L'appairage, lui, passe toujours.
-        let affiche = b.securite.afficher_code(&code_de(&a.id())).await.unwrap();
         assert_eq!(session(&a, &b, APPAIRAGE_ALPN, Some(&lire_code(&affiche).unwrap())).await, Ok(Mode::Appairage));
         for c in [&a, &b] {
             let _ = std::fs::remove_dir_all(&c.dossier);
